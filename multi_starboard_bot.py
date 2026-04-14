@@ -649,16 +649,16 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
                 break
 
     # ── Step 4c：決定是否需要補送 unfurl ──
-    #
-    # 新邏輯（修正版）：
-    #   - 有「真實影片附件」→ 一定要 unfurl，否則使用者只看得到封面圖
-    #   - 根本抓不到靜態圖 → fallback unfurl，至少讓頻道有連結可點
-    #   - 已經有靜態圖 → 不 unfurl（避免冗餘的第二則訊息）
-    #
-    # 修正前的 bug：_has_video_media() 也檢查 embed.video，
-    # 但 fxtwitter 靜態圖片貼文的 embed 也常帶 video 欄位（只是縮圖），
-    # 導致有圖的貼文還是多送一則 unfurl。
-    needs_unfurl = _has_video_media(msg) or (media_url is None)
+    # 1. 檢查是否真的有影片 (附件或 Embed 影片)
+    is_video = _has_video_media(msg)
+    
+    # 2. 檢查文字中是否包含「已知是影片類」的網域連結
+    has_video_link = any(d in (msg.content or "").lower() for d in _UNFURL_VIDEO_DOMAINS)
+
+    # 只有當「確定是影片」或是「為了補救沒抓到圖的影片連結」時才 True
+    # 如果只是純文字貼文 (沒有影片網域連結)，就不會觸發
+    needs_unfurl = is_video or (has_video_link and media_url is None)
+    
     preview_urls = _extract_unfurl_urls(msg) if needs_unfurl else []
 
     # ── Step 4d：建立 embed ──
