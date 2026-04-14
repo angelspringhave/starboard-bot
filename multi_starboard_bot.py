@@ -1,80 +1,58 @@
 """
-Starboard 專用機器人（請使用「另一個 Discord Application」的 BOT_TOKEN）。
-勿與吹雪翻譯器／染岡 Tweetcord 共用同一顆 token，否則 Slash 指令會互相覆蓋。
+╔══════════════════════════════════════════════════════════════════╗
+║              Multi-Starboard Bot  —  優化版                      ║
+║                                                                  ║
+║  功能說明：                                                       ║
+║  - 支援多組 emoji → 頻道 的 Starboard 對應                        ║
+║  - 支援設定每組 emoji 的上榜最低反應數（min_count）                ║
+║  - 反應數低於門檻時自動從 Starboard 移除                           ║
+║  - 在 Starboard 頻道對貼文按「撤回表情」可刪除該貼文               ║
+║  - 有影片附件才補送 unfurl；純圖片不再多餘送一則                   ║
+║  - 設定存在 JSON 檔，重開機不會消失                                ║
+║                                                                  ║
+║  ⚠️  請使用「獨立的 Discord Application」的 BOT_TOKEN             ║
+║     勿與其他機器人共用，否則 Slash 指令會互相覆蓋                  ║
+╚══════════════════════════════════════════════════════════════════╝
 """
-import discord
-from discord.ext import commands
-from discord import app_commands
+
+import asyncio
 import json
 import os
 import re
+
+import discord
+from discord import app_commands
+from discord.ext import commands
 from dotenv import load_dotenv
 
-# --- 設定檔管理 (確保重開機後設定不會不見) ---
+# ────────────────────────────────────────────────
+# 環境變數 & 常數
+# ────────────────────────────────────────────────
 load_dotenv()
-BOT_TOKEN = os.getenv('BOT_TOKEN')
-GUILD_ID = os.getenv("GUILD_ID")  # 可選：填了就用伺服器同步（指令幾秒內出現）
+
+# .env 必須包含 BOT_TOKEN=你的token
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+
+# 可選：填了就用「伺服器同步」，指令幾秒內出現；留空則「全域同步」，最長 1 小時才出現
+GUILD_ID = os.getenv("GUILD_ID")
+
+# 設定檔路徑（和程式同目錄）
 CONFIG_FILE = "multi_starboard_config.json"
 
+# JSON 內存放全域設定（撤回 emoji 等）的 key，不可和 emoji key 撞名
 SETTINGS_KEY = "__settings__"
+
+# 撤回表情的預設值（管理員可透過指令改掉）
 DEFAULT_WITHDRAW_EMOJI = "👎"
 
-def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            # 向後相容：舊格式 {"emoji": channel_id}
-            # 新格式 {"emoji": {"channel_id": int, "min_count": int}}
-            migrated = False
-            if isinstance(data, dict):
-                # 確保設定區存在
-                if SETTINGS_KEY not in data or not isinstance(data.get(SETTINGS_KEY), dict):
-                    data[SETTINGS_KEY] = {"withdraw_emoji": DEFAULT_WITHDRAW_EMOJI}
-                    migrated = True
-                else:
-                    settings = data[SETTINGS_KEY]
-                    if "withdraw_emoji" not in settings:
-                        settings["withdraw_emoji"] = DEFAULT_WITHDRAW_EMOJI
-                        migrated = True
+# ────────────────────────────────────────────────
+# Regex 預先編譯（只需要編譯一次，效能較好）
+# ────────────────────────────────────────────────
 
-                for k, v in list(data.items()):
-                    if k == SETTINGS_KEY:
-                        continue
-                    if isinstance(v, int):
-                        data[k] = {"channel_id": v, "min_count": 1}
-                        migrated = True
-                    elif isinstance(v, dict):
-                        if "channel_id" in v and "min_count" not in v:
-                            v["min_count"] = 1
-                            migrated = True
-            if migrated:
-                save_config(data)
-            return data
-    # 格式會是 {"emoji": {"channel_id": int, "min_count": int}}
-    return {SETTINGS_KEY: {"withdraw_emoji": DEFAULT_WITHDRAW_EMOJI}}
-
-def save_config(data):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
-
-class MyBot(commands.Bot):
-    def __init__(self):
-        super().__init__(command_prefix="!", intents=discord.Intents.all())
-
-    async def setup_hook(self):
-        # 全域同步可能會延遲顯示；若提供 GUILD_ID 則改用伺服器同步（幾秒內生效）
-        if GUILD_ID:
-            guild = discord.Object(id=int(GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-            print(f"✅ Slash 指令已同步到 Guild：{GUILD_ID}")
-        else:
-            await self.tree.sync()
-            print("✅ Slash 指令已同步（全域）！")
-
-bot = MyBot()
-
+# 比對所有 http/https URL
 _PREVIEW_URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+
+# 這些網域的連結貼出去會被 Discord 自動展開預覽（unfurl）
 _UNFURL_VIDEO_DOMAINS = (
     "fxtwitter.com",
     "vxtwitter.com",
@@ -97,7 +75,106 @@ _UNFURL_VIDEO_DOMAINS = (
     "tenor.com",
 )
 
+
+# ════════════════════════════════════════════════
+# 設定檔讀寫
+# ════════════════════════════════════════════════
+
+def load_config() -> dict:
+    """
+    從 CONFIG_FILE 讀取設定並回傳 dict。
+
+    資料格式（新版）：
+    {
+        "__settings__": { "withdraw_emoji": "👎" },
+        "⭐": { "channel_id": 123456789, "min_count": 3 },
+        "🔥": { "channel_id": 987654321, "min_count": 1 },
+        ...
+    }
+
+    同時處理舊格式（{"emoji": channel_id}）的自動遷移，
+    讓從舊版升級的使用者不需要手動改 JSON。
+    """
+    if not os.path.exists(CONFIG_FILE):
+        # 檔案不存在：回傳含預設設定的空設定
+        return {SETTINGS_KEY: {"withdraw_emoji": DEFAULT_WITHDRAW_EMOJI}}
+
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        data: dict = json.load(f)
+
+    migrated = False  # 標記是否有做過遷移，決定最後要不要存檔
+
+    # 確保 __settings__ 區塊存在且格式正確
+    if SETTINGS_KEY not in data or not isinstance(data.get(SETTINGS_KEY), dict):
+        data[SETTINGS_KEY] = {"withdraw_emoji": DEFAULT_WITHDRAW_EMOJI}
+        migrated = True
+    else:
+        settings: dict = data[SETTINGS_KEY]
+        if "withdraw_emoji" not in settings:
+            settings["withdraw_emoji"] = DEFAULT_WITHDRAW_EMOJI
+            migrated = True
+
+    # 把舊格式 {"emoji": channel_id（int）} 遷移到新格式
+    for k, v in list(data.items()):
+        if k == SETTINGS_KEY:
+            continue
+        if isinstance(v, int):
+            # 舊：直接存 channel_id
+            data[k] = {"channel_id": v, "min_count": 1}
+            migrated = True
+        elif isinstance(v, dict) and "channel_id" in v and "min_count" not in v:
+            # 半新：有 channel_id 但沒 min_count
+            v["min_count"] = 1
+            migrated = True
+
+    if migrated:
+        save_config(data)
+
+    return data
+
+
+def save_config(data: dict) -> None:
+    """將設定 dict 以 UTF-8 JSON 寫回 CONFIG_FILE。"""
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+
+
+# ════════════════════════════════════════════════
+# Bot 初始化
+# ════════════════════════════════════════════════
+
+class MyBot(commands.Bot):
+    def __init__(self):
+        super().__init__(
+            command_prefix="!",
+            intents=discord.Intents.all(),
+        )
+
+    async def setup_hook(self):
+        """
+        Bot 啟動時執行一次：同步 Slash 指令到 Discord。
+        - 有填 GUILD_ID → 伺服器同步，幾秒內生效（適合開發測試）
+        - 沒填 GUILD_ID → 全域同步，最長需 1 小時才顯示
+        """
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            print(f"✅ Slash 指令已同步到 Guild：{GUILD_ID}")
+        else:
+            await self.tree.sync()
+            print("✅ Slash 指令已同步（全域）")
+
+
+bot = MyBot()
+
+
+# ════════════════════════════════════════════════
+# 工具函數：媒體偵測 & URL 擷取
+# ════════════════════════════════════════════════
+
 def _get_withdraw_emoji(config: dict) -> str:
+    """從 config 取出撤回表情符號，若無設定則回傳預設值。"""
     settings = config.get(SETTINGS_KEY)
     if isinstance(settings, dict):
         v = (settings.get("withdraw_emoji") or "").strip()
@@ -105,12 +182,30 @@ def _get_withdraw_emoji(config: dict) -> str:
             return v
     return DEFAULT_WITHDRAW_EMOJI
 
+
+def _has_actual_video_attachment(msg: discord.Message) -> bool:
+    """
+    判斷訊息是否有「真實的影片附件」。
+
+    ⚠️ 故意只看 attachments，不看 embeds.video：
+       fxtwitter / vxtwitter 等平台的靜態圖片貼文，
+       Discord embed 有時也會帶 video 欄位（只是縮圖預覽），
+       若把 embed.video 也算進來，會誤以為有影片而多送一則 unfurl。
+    """
+    for a in msg.attachments or []:
+        ct = (a.content_type or "").lower()
+        if ct.startswith("video/"):
+            return True
+    return False
+
+
 def _extract_unfurl_urls(msg: discord.Message) -> list[str]:
     """
-    回傳「貼出去就能讓 Discord 自動展開預覽」的 URL 清單。
+    從訊息中找出「應該補送 unfurl」的 URL 清單（最多一條）。
 
-    - Twitter/X 原站通常不會好好展開影片，所以優先抓 fxtwitter / vxtwitter
-    - Discord 影片附件：貼出 attachment.url 通常可直接顯示播放器（視客戶端/權限而定）
+    優先級：
+    1. 影片附件（直接貼附件 URL，Discord 通常能播放）
+    2. 訊息文字中包含已知可展開預覽的網域連結
     """
     urls: list[str] = []
 
@@ -119,50 +214,37 @@ def _extract_unfurl_urls(msg: discord.Message) -> list[str]:
         ct = (a.content_type or "").lower()
         if ct.startswith("video/"):
             urls.append(a.url)
-            break
+            break  # 只取第一個，夠用了
 
-    # 2) 文字中的連結（只挑會展開影片的網域）
-    for m in _PREVIEW_URL_RE.finditer(msg.content or ""):
-        url = m.group(0)
-        lowered = url.lower()
-        if any(d in lowered for d in _UNFURL_VIDEO_DOMAINS):
-            urls.append(url)
-            break
+    # 2) 文字連結（只抓會展開的網域）
+    if not urls:
+        for m in _PREVIEW_URL_RE.finditer(msg.content or ""):
+            url = m.group(0)
+            if any(d in url.lower() for d in _UNFURL_VIDEO_DOMAINS):
+                urls.append(url)
+                break
 
     return urls
 
-def _has_video_media(msg: discord.Message) -> bool:
-    # Discord 附件影片
-    for a in msg.attachments or []:
-        ct = (a.content_type or "").lower()
-        if ct.startswith("video/"):
-            return True
-    # 某些連結預覽會以 embed.video 出現（不保證每種平台都有）
-    for e in msg.embeds or []:
-        try:
-            if e.video and e.video.url:
-                return True
-        except Exception:
-            continue
-    return False
-
-def _parse_preview_message_id(footer_text: str | None) -> int | None:
-    if not footer_text:
-        return None
-    m = re.search(r"Preview ID:\s*(\d+)", footer_text)
-    return int(m.group(1)) if m else None
 
 def _pick_preview_media_url(msg: discord.Message) -> str | None:
-    # 1) 優先：原訊息附件圖片
+    """
+    嘗試從訊息中取得一張「可以放進 embed 圖片欄位」的靜態圖片 URL。
+
+    優先順序：
+    1. 附件中的圖片（最直接）
+    2. 附件中的第一個（沒標 content_type 的情況）
+    3. embed 的 image / thumbnail（例如 fxtwitter 回傳的預覽圖）
+
+    若都找不到，回傳 None（呼叫方再決定要不要 unfurl）。
+    """
     if msg.attachments:
         for a in msg.attachments:
-            ct = (a.content_type or "").lower()
-            if ct.startswith("image/"):
+            if (a.content_type or "").lower().startswith("image/"):
                 return a.url
-        # 沒標 content_type 就退而求其次用第一個附件
+        # 沒有 content_type 就退而求其次
         return msg.attachments[0].url
 
-    # 2) 其次：原訊息的 embed 圖片/縮圖（例如 fxtwitter 預覽）
     for e in msg.embeds or []:
         try:
             if e.image and e.image.url:
@@ -174,51 +256,117 @@ def _pick_preview_media_url(msg: discord.Message) -> str | None:
 
     return None
 
-# 尋找特定 Starboard 頻道中的訊息
-async def get_starboard_message(star_channel, original_message_id):
-    async for msg in star_channel.history(limit=100):
-        if msg.author == bot.user and msg.embeds:
-            if f"Message ID: {original_message_id}" in msg.embeds[0].footer.text:
-                return msg
-    return None
+
+# ════════════════════════════════════════════════
+# 工具函數：Starboard 訊息 footer 解析
+# ════════════════════════════════════════════════
 
 def _parse_original_message_id(footer_text: str | None) -> int | None:
+    """從 footer 文字解析原始訊息 ID（Message ID: XXXXX）。"""
     if not footer_text:
         return None
     m = re.search(r"Message ID:\s*(\d+)", footer_text)
     return int(m.group(1)) if m else None
 
-async def _find_starboard_main_by_preview_id(star_channel: discord.TextChannel, preview_id: int) -> discord.Message | None:
-    # 反查：在 starboard 頻道內找 footer 含 Preview ID 的主貼文
-    async for m in star_channel.history(limit=200):
+
+def _parse_preview_message_id(footer_text: str | None) -> int | None:
+    """從 footer 文字解析 unfurl preview 訊息 ID（Preview ID: XXXXX）。"""
+    if not footer_text:
+        return None
+    m = re.search(r"Preview ID:\s*(\d+)", footer_text)
+    return int(m.group(1)) if m else None
+
+
+def _format_starboard_content(
+    emoji_str: str, star_count: int, channel_mention: str, min_count: int
+) -> str:
+    """
+    產生 Starboard 訊息的顯示文字。
+
+    min_count == 1 且 star_count == 1 時不顯示數字（避免「⭐ 1 | #頻道」看起來多餘）；
+    其他情況顯示粗體數字。
+    """
+    if min_count == 1 and star_count == 1:
+        return f"{emoji_str} | {channel_mention}"
+    return f"{emoji_str} **{star_count}** | {channel_mention}"
+
+
+# ════════════════════════════════════════════════
+# 工具函數：Starboard 頻道訊息查詢
+# ════════════════════════════════════════════════
+
+async def get_starboard_message(
+    star_channel: discord.TextChannel,
+    original_message_id: int,
+) -> discord.Message | None:
+    """
+    在 Starboard 頻道的歷史訊息中，找到對應「原始訊息 ID」的那則 Bot 貼文。
+
+    ⚠️ 目前用 history(limit=500) 線性掃描。
+       若 Starboard 頻道非常活躍（幾千則），建議改用 config 存 ID 對應表。
+    """
+    async for msg in star_channel.history(limit=500):
+        if msg.author != bot.user or not msg.embeds:
+            continue
+        footer_text = (
+            msg.embeds[0].footer.text if msg.embeds[0].footer else None
+        ) or ""
+        if _parse_original_message_id(footer_text) == original_message_id:
+            return msg
+    return None
+
+
+async def _find_starboard_main_by_preview_id(
+    star_channel: discord.TextChannel,
+    preview_id: int,
+) -> discord.Message | None:
+    """
+    在 Starboard 頻道反查「Preview ID 對應的主貼文」。
+    用於：使用者按撤回表情的是 unfurl 訊息，需反查主貼文才能一起刪。
+    """
+    async for m in star_channel.history(limit=500):
         if m.author != bot.user or not m.embeds:
             continue
-        footer_text = (m.embeds[0].footer.text if m.embeds[0].footer else None) or ""
+        footer_text = (
+            m.embeds[0].footer.text if m.embeds[0].footer else None
+        ) or ""
         if f"Preview ID: {preview_id}" in footer_text:
             return m
     return None
 
+
+# ════════════════════════════════════════════════
+# 撤回邏輯
+# ════════════════════════════════════════════════
+
 async def _handle_thumbdown_withdraw(payload: discord.RawReactionActionEvent) -> bool:
+    """
+    當使用者在 Starboard 頻道對貼文按下「撤回表情」時，
+    自動刪除主貼文與對應的 unfurl preview 訊息。
+
+    回傳 True 表示「這個事件已被撤回邏輯處理，不需要再繼續往下跑」。
+    回傳 False 表示「不是撤回事件，繼續走 Starboard 上榜邏輯」。
+    """
     config = load_config()
     withdraw_emoji = _get_withdraw_emoji(config)
 
-    # 只處理設定的撤回表情
+    # 不是撤回表情 → 交給後續處理
     if str(payload.emoji) != withdraw_emoji:
         return False
 
-    # 只在「任何被設定成 starboard 的頻道」內生效
+    # 收集所有 Starboard 頻道 ID
     star_channel_ids: set[int] = set()
     for k, entry in config.items():
         if k == SETTINGS_KEY:
             continue
-        if isinstance(entry, int):
-            star_channel_ids.add(entry)
-        elif isinstance(entry, dict) and "channel_id" in entry:
-            try:
-                star_channel_ids.add(int(entry["channel_id"]))
-            except Exception:
-                continue
+        try:
+            cid = entry if isinstance(entry, int) else int(entry.get("channel_id", 0))
+            if cid:
+                star_channel_ids.add(cid)
+        except Exception:
+            continue
 
+    # 不在 Starboard 頻道內 → 交給後續處理
     if payload.channel_id not in star_channel_ids:
         return False
 
@@ -229,14 +377,16 @@ async def _handle_thumbdown_withdraw(payload: discord.RawReactionActionEvent) ->
     try:
         reacted_msg = await star_channel.fetch_message(payload.message_id)
     except Exception:
-        return True  # 反正只處理撤回，不要再往下跑
+        return True  # 找不到訊息，但仍視為撤回事件，不往下跑上榜邏輯
 
     main_msg: discord.Message | None = None
     preview_msg: discord.Message | None = None
 
-    # 情況 A：你按到的是主貼文（embed footer 有 Message ID / Preview ID）
+    # 情況 A：使用者按在主貼文上（footer 有 Message ID）
     if reacted_msg.author == bot.user and reacted_msg.embeds:
-        footer_text = (reacted_msg.embeds[0].footer.text if reacted_msg.embeds[0].footer else None) or ""
+        footer_text = (
+            reacted_msg.embeds[0].footer.text if reacted_msg.embeds[0].footer else None
+        ) or ""
         if _parse_original_message_id(footer_text):
             main_msg = reacted_msg
             preview_id = _parse_preview_message_id(footer_text)
@@ -246,12 +396,12 @@ async def _handle_thumbdown_withdraw(payload: discord.RawReactionActionEvent) ->
                 except Exception:
                     preview_msg = None
 
-    # 情況 B：你按到的是 unfurl 連結那則（反查主貼文）
+    # 情況 B：使用者按在 unfurl preview 那則上（反查主貼文）
     if not main_msg:
         main_msg = await _find_starboard_main_by_preview_id(star_channel, reacted_msg.id)
         preview_msg = reacted_msg
 
-    # 刪除（盡量兩則一起刪）
+    # 嘗試刪除（兩則一起刪，任一失敗不影響另一則）
     for m in (preview_msg, main_msg):
         if not m:
             continue
@@ -262,34 +412,47 @@ async def _handle_thumbdown_withdraw(payload: discord.RawReactionActionEvent) ->
 
     return True
 
-def _format_starboard_content(emoji_str: str, star_count: int, channel_mention: str, min_count: int) -> str:
-    if min_count == 1 and star_count == 1:
-        return f"{emoji_str} | {channel_mention}"
-    return f"{emoji_str} **{star_count}** | {channel_mention}"
 
-# --- ✨ Slash 指令 1：新增/更新 Starboard 設定 ---
-@bot.tree.command(name="starboard_add", description="新增一個表情符號對應的 Starboard 頻道")
-@app_commands.describe(emoji="輸入表情符號", channel="選擇對應的頻道", min_count="幾個反應才上榜（預設 1）")
+# ════════════════════════════════════════════════
+# Slash 指令
+# ════════════════════════════════════════════════
+
+@bot.tree.command(
+    name="starboard_add",
+    description="新增一個表情符號對應的 Starboard 頻道",
+)
+@app_commands.describe(
+    emoji="輸入表情符號（例如 ⭐ 或自訂表情）",
+    channel="訊息達標後要傳送到哪個頻道",
+    min_count="至少幾個反應才上榜（預設 1）",
+)
 async def starboard_add(
     interaction: discord.Interaction,
     emoji: str,
     channel: discord.TextChannel,
     min_count: app_commands.Range[int, 1, 100] = 1,
 ):
+    """管理員可用此指令新增（或覆蓋）一組 emoji→頻道 的 Starboard 設定。"""
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("❌ 需要管理員權限", ephemeral=True)
 
     config = load_config()
-    config[emoji] = {"channel_id": channel.id, "min_count": int(min_count)}  # 建立對應關係
+    config[emoji] = {"channel_id": channel.id, "min_count": int(min_count)}
     save_config(config)
 
     await interaction.response.send_message(
-        f"✅ 已設定：當訊息收到 {emoji} 且反應數 ≥ **{min_count}** 時，會傳送到 {channel.mention}"
+        f"✅ 已設定：訊息收到 {emoji} 且反應數 ≥ **{min_count}** 時，"
+        f"會傳送到 {channel.mention}"
     )
 
-# --- ✨ Slash 指令 2：移除 Starboard 設定 ---
-@bot.tree.command(name="starboard_remove", description="移除某個表情符號的 Starboard 設定")
+
+@bot.tree.command(
+    name="starboard_remove",
+    description="移除某個表情符號的 Starboard 設定",
+)
+@app_commands.describe(emoji="要移除設定的表情符號")
 async def starboard_remove(interaction: discord.Interaction, emoji: str):
+    """移除某個 emoji 的 Starboard 設定，但不會刪除已發布到頻道的貼文。"""
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("❌ 需要管理員權限", ephemeral=True)
 
@@ -299,22 +462,33 @@ async def starboard_remove(interaction: discord.Interaction, emoji: str):
         save_config(config)
         await interaction.response.send_message(f"🗑️ 已移除 {emoji} 的 Starboard 設定")
     else:
-        await interaction.response.send_message(f"❓ 找不到 {emoji} 的相關設定", ephemeral=True)
+        await interaction.response.send_message(
+            f"❓ 找不到 {emoji} 的相關設定", ephemeral=True
+        )
 
-# --- ✨ Slash 指令 3：更新上榜門檻 ---
-@bot.tree.command(name="starboard_threshold", description="更新某個表情符號的上榜門檻（預設 1）")
-@app_commands.describe(emoji="輸入表情符號", min_count="幾個反應才上榜（最少 1）")
+
+@bot.tree.command(
+    name="starboard_threshold",
+    description="更新某個表情符號的上榜門檻",
+)
+@app_commands.describe(
+    emoji="要調整門檻的表情符號",
+    min_count="新門檻（至少 1）",
+)
 async def starboard_threshold(
     interaction: discord.Interaction,
     emoji: str,
     min_count: app_commands.Range[int, 1, 100] = 1,
 ):
+    """單獨調整門檻，不影響已設定的頻道。"""
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("❌ 需要管理員權限", ephemeral=True)
 
     config = load_config()
     if emoji not in config:
-        return await interaction.response.send_message(f"❓ 找不到 {emoji} 的相關設定", ephemeral=True)
+        return await interaction.response.send_message(
+            f"❓ 找不到 {emoji} 的相關設定", ephemeral=True
+        )
 
     entry = config[emoji]
     if isinstance(entry, int):
@@ -323,23 +497,30 @@ async def starboard_threshold(
     config[emoji] = entry
     save_config(config)
 
-    await interaction.response.send_message(f"✅ 已更新：{emoji} 的上榜門檻為：**{min_count}**")
+    await interaction.response.send_message(
+        f"✅ 已更新：{emoji} 的上榜門檻為 **{min_count}**"
+    )
 
-# --- ✨ Slash 指令 4：查看目前設定 ---
-@bot.tree.command(name="starboard_list", description="查看目前已設定的 emoji 對應頻道與上榜門檻")
+
+@bot.tree.command(
+    name="starboard_list",
+    description="查看目前所有 Starboard 設定",
+)
 async def starboard_list(interaction: discord.Interaction):
+    """列出每組 emoji → 頻道 + 門檻，只有自己看得到（ephemeral）。"""
     config = load_config()
-    # 若只有 settings，視為沒有 starboard 設定
-    if not config or (len(config) == 1 and SETTINGS_KEY in config):
-        return await interaction.response.send_message("（目前沒有任何 Starboard 設定）", ephemeral=True)
+
+    # 過濾掉 __settings__，只看 emoji 設定
+    entries = {k: v for k, v in config.items() if k != SETTINGS_KEY}
+    if not entries:
+        return await interaction.response.send_message(
+            "（目前沒有任何 Starboard 設定）", ephemeral=True
+        )
 
     lines = []
-    for emoji, entry in config.items():
-        if emoji == SETTINGS_KEY:
-            continue
+    for emoji, entry in entries.items():
         if isinstance(entry, int):
-            channel_id = entry
-            min_count = 1
+            channel_id, min_count = entry, 1
         else:
             channel_id = entry.get("channel_id")
             min_count = entry.get("min_count", 1)
@@ -347,10 +528,18 @@ async def starboard_list(interaction: discord.Interaction):
 
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-# --- ✨ Slash 指令 5：設定撤回用表情符號 ---
-@bot.tree.command(name="starboard_withdraw_emoji", description="設定在 Starboard 頻道按哪個表情符號會自動撤回貼文（預設 👎）")
-@app_commands.describe(emoji="要用來撤回的表情符號（例如 👎 或 🗑️ 或 自訂表情）")
+
+@bot.tree.command(
+    name="starboard_withdraw_emoji",
+    description="設定在 Starboard 頻道按哪個表情符號會自動撤回貼文（預設 👎）",
+)
+@app_commands.describe(emoji="要用來撤回的表情符號")
 async def starboard_withdraw_emoji(interaction: discord.Interaction, emoji: str):
+    """
+    設定撤回表情符號。
+    設定後，任何人在 Starboard 頻道對 Bot 發的主貼文或 unfurl 按這個表情，
+    主貼文和對應的 unfurl 訊息都會被刪除。
+    """
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("❌ 需要管理員權限", ephemeral=True)
 
@@ -367,157 +556,231 @@ async def starboard_withdraw_emoji(interaction: discord.Interaction, emoji: str)
     save_config(config)
 
     await interaction.response.send_message(
-        f"✅ 已設定：在 Starboard 頻道按 {emoji} 會自動撤回（刪除主貼文與 unfurl）"
+        f"✅ 已設定：在 Starboard 頻道按 {emoji} 會自動撤回主貼文與 unfurl"
     )
 
-# --- ✨ Slash 指令 6：查看 Starboard 全域設定 ---
-@bot.tree.command(name="starboard_settings", description="查看 Starboard 全域設定（例如撤回表情符號）")
+
+@bot.tree.command(
+    name="starboard_settings",
+    description="查看 Starboard 全域設定",
+)
 async def starboard_settings(interaction: discord.Interaction):
+    """顯示目前的全域設定（撤回表情符號等）。"""
     config = load_config()
     withdraw_emoji = _get_withdraw_emoji(config)
     await interaction.response.send_message(
-        "\n".join(
-            [
-                f"- 撤回表情符號：{withdraw_emoji}",
-                "（在任何 Starboard 頻道對主貼文或 unfurl 訊息按該表情即可撤回）",
-            ]
-        ),
+        f"- 撤回表情符號：{withdraw_emoji}\n"
+        "（在任何 Starboard 頻道對主貼文或 unfurl 按該表情即可撤回）",
         ephemeral=True,
     )
 
-# --- 事件處理：新增反應 ---
+
+# ════════════════════════════════════════════════
+# 事件：新增反應
+# ════════════════════════════════════════════════
+
 @bot.event
-async def on_raw_reaction_add(payload):
-    # 在 starboard 頻道按 👎 直接撤回（主貼文或 unfurl 都算）
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    """
+    每次有人在任何頻道加上反應時觸發。
+
+    流程：
+    1. 先確認是不是「在 Starboard 頻道按撤回表情」→ 是的話刪文並結束
+    2. 確認這個 emoji 有沒有設定 Starboard 目標頻道
+    3. 計算目前反應數
+    4. 達標 → 在 Starboard 頻道建立或更新貼文
+    5. 若是影片附件 → 補送一則 unfurl preview
+    """
+
+    # ── Step 1：撤回檢查 ──
     if await _handle_thumbdown_withdraw(payload):
         return
 
+    # ── Step 2：確認 emoji 有設定 ──
     config = load_config()
     emoji_str = str(payload.emoji)
-    
-    # 檢查這個表情是否有在設定清單中
     if emoji_str not in config:
         return
-        
+
     entry = config[emoji_str]
     if isinstance(entry, int):
-        star_channel_id = entry
-        min_count = 1
+        star_channel_id, min_count = entry, 1
     else:
         star_channel_id = entry.get("channel_id")
         min_count = int(entry.get("min_count", 1))
 
+    # 不計算在 Starboard 頻道本身發生的反應
     if payload.channel_id == star_channel_id:
         return
 
-    star_channel = bot.get_channel(star_channel_id)
-    channel = bot.get_channel(payload.channel_id)
+    # ── Step 3：取得反應數 ──
+    star_channel: discord.TextChannel = bot.get_channel(star_channel_id)
+    channel: discord.TextChannel = bot.get_channel(payload.channel_id)
     msg = await channel.fetch_message(payload.message_id)
-
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
 
-    if star_count >= min_count:
-        existing_msg = await get_starboard_message(star_channel, msg.id)
-        
-        embed = discord.Embed(description=msg.content or "（無文字內容）", color=0xFFAC33)
-        embed.timestamp = msg.created_at
-        embed.set_author(name=msg.author.display_name, icon_url=msg.author.display_avatar.url)
-        embed.add_field(name="原文連結", value=f"[點我跳轉]({msg.jump_url})")
+    # ── Step 4a：未達門檻，什麼都不做 ──
+    if star_count < min_count:
+        return
 
-        # fxtwitter / 其他連結預覽有時候會晚幾秒才把圖片塞進 embed，
-        # 所以若抓不到媒體，稍微等一下再 refetch 降低「有時有、有時沒有」。
-        media_url = _pick_preview_media_url(msg)
-        if not media_url:
-            for _ in range(3):  # 最多再等 6 秒
-                await asyncio.sleep(2)
-                try:
-                    msg = await channel.fetch_message(payload.message_id)
-                except Exception:
-                    break
-                media_url = _pick_preview_media_url(msg)
-                if media_url:
-                    break
+    # ── Step 4b：嘗試抓圖片預覽 URL（最多重試 3 次，等待 fxtwitter 等平台塞入 embed）──
+    media_url = _pick_preview_media_url(msg)
+    if not media_url:
+        for _ in range(3):
+            await asyncio.sleep(2)
+            try:
+                msg = await channel.fetch_message(payload.message_id)
+            except Exception:
+                break
+            media_url = _pick_preview_media_url(msg)
+            if media_url:
+                break
 
-        # 只有在「影片」或「第一則抓不到圖片預覽」時，才補第二則 unfurl
-        needs_unfurl = _has_video_media(msg) or (media_url is None)
-        preview_urls = _extract_unfurl_urls(msg) if needs_unfurl else []
+    # ── Step 4c：決定是否需要補送 unfurl ──
+    #
+    # 新邏輯（修正版）：
+    #   - 有「真實影片附件」→ 一定要 unfurl，否則使用者只看得到封面圖
+    #   - 根本抓不到靜態圖 → fallback unfurl，至少讓頻道有連結可點
+    #   - 已經有靜態圖 → 不 unfurl（避免冗餘的第二則訊息）
+    #
+    # 修正前的 bug：_has_video_media() 也檢查 embed.video，
+    # 但 fxtwitter 靜態圖片貼文的 embed 也常帶 video 欄位（只是縮圖），
+    # 導致有圖的貼文還是多送一則 unfurl。
+    needs_unfurl = _has_actual_video_attachment(msg) or (media_url is None)
+    preview_urls = _extract_unfurl_urls(msg) if needs_unfurl else []
 
-        preview_id: int | None = None
-        if existing_msg and existing_msg.embeds:
-            preview_id = _parse_preview_message_id(existing_msg.embeds[0].footer.text)
+    # ── Step 4d：建立 embed ──
+    embed = discord.Embed(
+        description=msg.content or "（無文字內容）",
+        color=0xFFAC33,
+    )
+    embed.timestamp = msg.created_at
+    embed.set_author(
+        name=msg.author.display_name,
+        icon_url=msg.author.display_avatar.url,
+    )
+    embed.add_field(name="原文連結", value=f"[點我跳轉]({msg.jump_url})")
+    if media_url:
+        embed.set_image(url=media_url)
 
-        footer = f"Message ID: {msg.id}"
-        if preview_urls and preview_id:
-            footer += f" | Preview ID: {preview_id}"
+    content_text = _format_starboard_content(emoji_str, star_count, channel.mention, min_count)
+
+    # ── Step 5：更新或新建 Starboard 貼文 ──
+    existing_msg = await get_starboard_message(star_channel, msg.id)
+
+    # 取出舊的 preview_id（若存在）
+    old_preview_id: int | None = None
+    if existing_msg and existing_msg.embeds and existing_msg.embeds[0].footer:
+        old_preview_id = _parse_preview_message_id(existing_msg.embeds[0].footer.text)
+
+    # footer 預設不含 Preview ID
+    footer = f"Message ID: {msg.id}"
+
+    if existing_msg:
+        # 已有舊貼文 → 只更新 content 和 embed
+        if preview_urls and old_preview_id:
+            # 舊的 preview 訊息仍存在，沿用 ID
+            footer += f" | Preview ID: {old_preview_id}"
         embed.set_footer(text=footer)
+        await existing_msg.edit(content=content_text, embed=embed)
 
-        if media_url:
-            embed.set_image(url=media_url)
+        # 若需要 unfurl 但舊貼文還沒有 → 補送並把 ID 寫回 footer
+        if preview_urls and not old_preview_id:
+            preview_msg = await star_channel.send(preview_urls[0])
+            embed.set_footer(text=f"Message ID: {msg.id} | Preview ID: {preview_msg.id}")
+            await existing_msg.edit(embed=embed)
+    else:
+        # 全新貼文
+        embed.set_footer(text=footer)
+        star_msg = await star_channel.send(content=content_text, embed=embed)
 
-        content = _format_starboard_content(emoji_str, star_count, channel.mention, min_count)
+        # 若需要 unfurl → 補送並把 ID 寫回主貼文 footer
+        if preview_urls:
+            preview_msg = await star_channel.send(preview_urls[0])
+            embed.set_footer(text=f"Message ID: {msg.id} | Preview ID: {preview_msg.id}")
+            await star_msg.edit(embed=embed)
 
-        if existing_msg:
-            await existing_msg.edit(content=content, embed=embed)
 
-            # 如果需要影片預覽但還沒有 preview 訊息，就補一則並把 ID 寫回 footer
-            if preview_urls and not preview_id:
-                preview_msg = await star_channel.send(preview_urls[0])
-                embed.set_footer(text=f"Message ID: {msg.id} | Preview ID: {preview_msg.id}")
-                await existing_msg.edit(embed=embed)
-        else:
-            star_msg = await star_channel.send(content=content, embed=embed)
-            if preview_urls:
-                preview_msg = await star_channel.send(preview_urls[0])
-                embed.set_footer(text=f"Message ID: {msg.id} | Preview ID: {preview_msg.id}")
-                await star_msg.edit(embed=embed)
+# ════════════════════════════════════════════════
+# 事件：移除反應
+# ════════════════════════════════════════════════
 
-# --- 事件處理：移除反應 ---
 @bot.event
-async def on_raw_reaction_remove(payload):
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
+    """
+    每次有人移除反應時觸發。
+
+    流程：
+    1. 確認這個 emoji 有設定 Starboard
+    2. 重新計算反應數
+    3. 反應數 == 0 或低於門檻 → 從 Starboard 刪除貼文（含 unfurl）
+    4. 反應數仍在門檻以上 → 只更新顯示數字
+    """
     config = load_config()
     emoji_str = str(payload.emoji)
-    
+
     if emoji_str not in config:
         return
 
     entry = config[emoji_str]
     if isinstance(entry, int):
-        star_channel_id = entry
+        star_channel_id, min_count = entry, 1
     else:
         star_channel_id = entry.get("channel_id")
-    star_channel = bot.get_channel(star_channel_id)
-    channel = bot.get_channel(payload.channel_id)
-    msg = await channel.fetch_message(payload.message_id)
+        min_count = int(entry.get("min_count", 1))
+
+    star_channel: discord.TextChannel = bot.get_channel(star_channel_id)
+    channel: discord.TextChannel = bot.get_channel(payload.channel_id)
+
+    try:
+        msg = await channel.fetch_message(payload.message_id)
+    except Exception:
+        return
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
     existing_msg = await get_starboard_message(star_channel, msg.id)
-    
-    if existing_msg:
-        preview_id: int | None = None
-        if existing_msg.embeds:
-            preview_id = _parse_preview_message_id(existing_msg.embeds[0].footer.text)
-        if star_count == 0:
-            if preview_id:
-                try:
-                    preview_msg = await star_channel.fetch_message(preview_id)
-                    await preview_msg.delete()
-                except Exception:
-                    pass
-            await existing_msg.delete() # 歸零就刪除
-        else:
-            # min_count 只影響顯示「1」的格式；若未找到設定就當作 1
-            entry = config.get(emoji_str)
-            if isinstance(entry, int):
-                min_count = 1
-            elif isinstance(entry, dict):
-                min_count = int(entry.get("min_count", 1))
-            else:
-                min_count = 1
-            await existing_msg.edit(content=_format_starboard_content(emoji_str, star_count, channel.mention, min_count))
+
+    if not existing_msg:
+        return  # Starboard 上根本沒有這則，不用處理
+
+    # 取出 preview 訊息 ID（如果有）
+    preview_id: int | None = None
+    if existing_msg.embeds and existing_msg.embeds[0].footer:
+        preview_id = _parse_preview_message_id(existing_msg.embeds[0].footer.text)
+
+    if star_count < min_count:
+        # ── 低於門檻（含歸零） → 刪除 Starboard 貼文 ──
+        #
+        # 修正前的 bug：只有 star_count == 0 才刪，
+        # 導致反應數掉到 min_count 以下但不為零時，貼文仍留在 Starboard。
+        if preview_id:
+            try:
+                preview_msg = await star_channel.fetch_message(preview_id)
+                await preview_msg.delete()
+            except Exception:
+                pass
+        try:
+            await existing_msg.delete()
+        except Exception:
+            pass
+    else:
+        # ── 仍在門檻以上 → 只更新數字 ──
+        await existing_msg.edit(
+            content=_format_starboard_content(emoji_str, star_count, channel.mention, min_count)
+        )
+
+
+# ════════════════════════════════════════════════
+# 事件：Bot 就緒
+# ════════════════════════════════════════════════
 
 @bot.event
 async def on_ready():
-    print(f'Logged in as {bot.user}')
+    print(f"✅ 已登入：{bot.user}（ID: {bot.user.id}）")
 
-# 啟動機器人
+
+# ════════════════════════════════════════════════
+# 啟動
+# ════════════════════════════════════════════════
+
 bot.run(BOT_TOKEN)
