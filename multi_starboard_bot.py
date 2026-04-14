@@ -703,6 +703,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             await existing_msg.edit(embed=embed)
     else:
         # 全新貼文
+        print(f"[{now}] 🚀 達標！發送全新 Starboard 貼文 (Message ID: {msg.id})")
         embed.set_footer(text=footer)
         star_msg = await star_channel.send(content=content_text, embed=embed)
 
