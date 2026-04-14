@@ -715,6 +715,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
         # 若需要 unfurl → 補送並把 ID 寫回主貼文 footer
         if preview_urls:
+            print(f"[{time_str}] 🎬 補送影片 Unfurl 連結")
             preview_msg = await star_channel.send(preview_urls[0])
             embed.set_footer(text=f"Message ID: {msg.id} | Preview ID: {preview_msg.id}")
             await star_msg.edit(embed=embed)
