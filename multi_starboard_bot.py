@@ -189,19 +189,20 @@ def _get_withdraw_emoji(config: dict) -> str:
     return DEFAULT_WITHDRAW_EMOJI
 
 
-def _has_actual_video_attachment(msg: discord.Message) -> bool:
+def _has_video_media(msg: discord.Message) -> bool:
     """
-    判斷訊息是否有「真實的影片附件」。
-
-    ⚠️ 故意只看 attachments，不看 embeds.video：
-       fxtwitter / vxtwitter 等平台的靜態圖片貼文，
-       Discord embed 有時也會帶 video 欄位（只是縮圖預覽），
-       若把 embed.video 也算進來，會誤以為有影片而多送一則 unfurl。
+    判斷訊息是否包含影片（無論是直接上傳的附件，還是連結產生的 Embed 影片）
     """
+    # 1. 檢查真實的影片附件 (例如 .mp4)
     for a in msg.attachments or []:
-        ct = (a.content_type or "").lower()
-        if ct.startswith("video/"):
+        if (a.content_type or "").lower().startswith("video/"):
             return True
+            
+    # 2. 檢查 Embeds 裡面有沒有影片播放器 (例如 Twitter, TikTok, YouTube 連結)
+    for e in msg.embeds or []:
+        if e.video and e.video.url:
+            return True
+            
     return False
 
 
@@ -652,7 +653,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     # 修正前的 bug：_has_video_media() 也檢查 embed.video，
     # 但 fxtwitter 靜態圖片貼文的 embed 也常帶 video 欄位（只是縮圖），
     # 導致有圖的貼文還是多送一則 unfurl。
-    needs_unfurl = _has_actual_video_attachment(msg) or (media_url is None)
+    needs_unfurl = _has_video_media(msg) or (media_url is None)
     preview_urls = _extract_unfurl_urls(msg) if needs_unfurl else []
 
     # ── Step 4d：建立 embed ──
