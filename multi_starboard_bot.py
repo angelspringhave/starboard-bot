@@ -705,7 +705,12 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     else:
         # 全新貼文
         print(f"[{now}] 🚀 達標！發送全新 Starboard 貼文 (Message ID: {msg.id})")
-        embed.set_footer(text=footer)
+        # 取得現在時間並格式化
+        time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # 將時間放在最前面，後面接著原本的 ID 資訊
+        footer = f"{time_str} | Message ID: {msg.id}"
+        if preview_urls and old_preview_id:
+            footer += f" | Preview ID: {old_preview_id}"
         star_msg = await star_channel.send(content=content_text, embed=embed)
 
         # 若需要 unfurl → 補送並把 ID 寫回主貼文 footer
