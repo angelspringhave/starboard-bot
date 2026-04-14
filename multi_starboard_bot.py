@@ -15,6 +15,12 @@
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
+from __future__ import annotations
+
+import sys
+import io
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True)
+
 import asyncio
 import json
 import os
