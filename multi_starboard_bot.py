@@ -625,6 +625,10 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     channel: discord.TextChannel = bot.get_channel(payload.channel_id)
     msg = await channel.fetch_message(payload.message_id)
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
+    
+    #(印出目前反應狀況)
+    now = datetime.datetime.now().strftime('%H:%M:%S')
+    print(f"[{now}] 📥 收到反應 {emoji_str} | 目前: {star_count}/{min_count} | 來自: {msg.author.display_name}")
 
     # ── Step 4a：未達門檻，什麼都不做 ──
     if star_count < min_count:

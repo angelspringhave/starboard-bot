@@ -1,0 +1,21 @@
+# 複製到 VM 後改名為 starboard-bot.service，修改路徑與使用者，再：
+#   sudo cp starboard-bot.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now starboard-bot
+
+[Unit]
+Description=Discord Starboard Bot (dedicated app; do not reuse Fubuki/Someoka token)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_LINUX_USER
+WorkingDirectory=/home/YOUR_LINUX_USER/starboard-bot
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/YOUR_LINUX_USER/starboard-bot/.venv/bin/python "/home/YOUR_LINUX_USER/starboard-bot/multi starboard bot.py"
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
