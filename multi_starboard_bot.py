@@ -752,6 +752,8 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
     existing_msg = await get_starboard_message(star_channel, msg.id)
+    now = datetime.datetime.now().strftime('%H:%M:%S')
+    print(f"[{now}] 📤 移除反應 {emoji_str} | 剩餘: {star_count}/{min_count}")
 
     if not existing_msg:
         return  # Starboard 上根本沒有這則，不用處理
@@ -763,7 +765,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
     if star_count < min_count:
         # ── 低於門檻（含歸零） → 刪除 Starboard 貼文 ──
-        #
+        print(f"[{now}] 🗑️ 反應低於門檻，刪除 Starboard 貼文 (Message ID: {msg.id})")
         # 修正前的 bug：只有 star_count == 0 才刪，
         # 導致反應數掉到 min_count 以下但不為零時，貼文仍留在 Starboard。
         if preview_id:
