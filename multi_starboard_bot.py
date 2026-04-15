@@ -828,7 +828,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         return
 
     await _send_log(discord.Embed(
-        title=f"⭐ 新增 Starboard",
+        title=f"⭐ 已收藏 {msg.author.mention} 的訊息到 {star_channel.mention}",
         description=f"{msg.author.mention} 的訊息在 {channel.mention} 獲得 {star_count} 個 {emoji_str}",
         color=color,
         timestamp=now,
