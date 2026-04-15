@@ -1,4 +1,5 @@
 .env
+venv/
 .venv/
 nohup.out
 __pycache__/
