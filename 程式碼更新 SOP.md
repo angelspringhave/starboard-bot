@@ -1,5 +1,18 @@
 # 標準作業流程
 
+---
+使用 Systemd 後：
+'
+
+cd ~/starboard-bot
+git pull
+
+# 讓 Systemd 重新啟動該服務，它會自動抓新的程式碼跑
+sudo systemctl restart starboard
+
+'
+---
+
 1. 在 VS Code：直接修改程式碼。
 
 2. 在 VS Code：按下 Commit 和 Sync Changes（Push），把修改推上 GitHub。
