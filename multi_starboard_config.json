@@ -1,17 +1,33 @@
 {
     "✍️": {
         "channel_id": 1493311248945909953,
-        "min_count": 1
+        "min_count": 1,
+        "color": 16755763,
+        "allow_self_star": null
     },
     "__settings__": {
-        "withdraw_emoji": "👎"
+        "withdraw_emoji": "👎",
+        "allow_self_star": true,
+        "blacklist": [],
+        "log_channel_id": 1455920048442052628,
+        "error_channel_id": 1489990475242012834
     },
     "🎷": {
         "channel_id": 1493311248945909953,
-        "min_count": 1
+        "min_count": 1,
+        "color": 16755763,
+        "allow_self_star": null
     },
     "❤️": {
         "channel_id": 1493372308683751607,
-        "min_count": 1
+        "min_count": 1,
+        "color": 16755763,
+        "allow_self_star": null
+    },
+    "__index__": {
+        "1493786720326647808": {
+            "star_id": 1493902368385925220,
+            "preview_id": 1493902369287831623
+        }
     }
 }
