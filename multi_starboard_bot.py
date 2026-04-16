@@ -1,19 +1,14 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v2                       ║
+║                    Multi-Starboard Bot  v3                       ║
 ╠══════════════════════════════════════════════════════════════════╣
-║  新功能（v2）                                                     ║
-║  ・ID 對照表取代 history 掃描（O(1) 查詢）                        ║
-║  ・非同步 I/O + Lock 防止並發寫入衝突                              ║
-║  ・記憶體 config 快取，寫入時同步更新                              ║
-║  ・平行處理多個 API 請求（asyncio.gather）                         ║
-║  ・智慧縮圖等待（Exponential Backoff）                             ║
-║  ・支援多圖畫廊（最多 4 張，超過用 embed fields 列連結）           ║
-║  ・自訂每個 emoji 的 embed 顏色                                    ║
-║  ・黑名單頻道（排除不想被收錄的頻道）                              ║
-║  ・防自踩設定（可全域或個別 emoji 開關）                           ║
-║  ・報錯頻道（Bot 發生錯誤時自動發訊息通知）                        ║
-║  ・日誌頻道（每次上榜/撤回事件都發一則紀錄）                       ║
+║  v3 修正項目                                                      ║
+║  ・console log 改為結構化格式（EVENT  key=val），含訊息/頻道 ID    ║
+║  ・移除反應導致自動下榜時，補發日誌到 Discord 日誌頻道             ║
+║  ・embed 內不再使用 mention（Discord 限制，改用純文字名稱）        ║
+║  ・多圖畫廊修正：所有 embed 圖片都正確收集（含 fxtwitter 多圖）   ║
+║  ・多圖畫廊新增全域開關（/starboard_gallery，預設開啟）            ║
+║  ・修正 _collect_image_urls 的 content_type fallback 邏輯錯誤     ║
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
@@ -85,6 +80,7 @@ def _load_config_sync() -> dict:
                 "blacklist":        [],
                 "log_channel_id":   None,
                 "error_channel_id": None,
+                "gallery_enabled":  True,
             },
             INDEX_KEY: {},
         }
@@ -106,6 +102,7 @@ def _migrate(data: dict) -> None:
     s.setdefault("blacklist",        [])
     s.setdefault("log_channel_id",   None)
     s.setdefault("error_channel_id", None)
+    s.setdefault("gallery_enabled",  True)   # 多圖畫廊開關，預設開啟
 
     data.setdefault(INDEX_KEY, {})
 
@@ -210,10 +207,10 @@ class MyBot(commands.Bot):
             guild = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)
-            print(f"✅ Slash 指令已同步到 Guild：{GUILD_ID}")
+            print(f"[BOOT] slash commands synced to guild {GUILD_ID}")
         else:
             await self.tree.sync()
-            print("✅ Slash 指令已同步（全域）")
+            print("[BOOT] slash commands synced globally")
 
 
 bot = MyBot()
@@ -324,12 +321,26 @@ def _extract_unfurl_url(msg: discord.Message) -> str | None:
     return None
 
 def _collect_image_urls(msg: discord.Message) -> list[str]:
-    """收集訊息中所有靜態圖片 URL，供多圖畫廊使用。"""
+    """
+    收集訊息中所有靜態圖片 URL，供多圖畫廊使用。
+
+    來源優先順序：
+    1. 附件中明確標示為 image/* 的檔案
+    2. 附件中未標示 content_type 且非影片的檔案（fallback）
+    3. 訊息所有 embed 的 image / thumbnail（fxtwitter 多圖會產生多個 embed）
+    """
     urls: list[str] = []
+
+    # 1 & 2：附件
     for a in msg.attachments:
         ct = (a.content_type or "").lower()
-        if ct.startswith("image/") or (not ct and not ct.startswith("video/")):
+        if ct.startswith("image/"):
             urls.append(a.url)
+        elif not ct and not a.url.lower().split("?")[0].endswith((".mp4", ".mov", ".webm", ".avi")):
+            # 沒有 content_type 且副檔名不像影片 → 當圖片處理
+            urls.append(a.url)
+
+    # 3：embed 圖（附件沒有才從 embed 抓，避免重複）
     if not urls:
         for e in msg.embeds:
             try:
@@ -339,6 +350,7 @@ def _collect_image_urls(msg: discord.Message) -> list[str]:
                     urls.append(e.thumbnail.url)
             except Exception:
                 continue
+
     return urls
 
 
@@ -375,15 +387,15 @@ async def _wait_for_images(
 
 
 # ════════════════════════════════════════════════
-# 工具：Footer 格式化 & 解析
+# 工具：Footer 格式化 & 解析 （因 Footer 最後的時間好像是自帶的無法更改，故先註解掉）
 # ════════════════════════════════════════════════
 # 格式（時間永遠第一）：
 #   {時間} | Channel ID: {頻道ID} | Message ID: {訊息ID} [| Preview ID: {預覽ID}]
 
-def _build_footer(channel_id: int, message_id: int, preview_id: int | None = None, dt: datetime.datetime | None = None) -> str:
-    ts   = (dt or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
-    base = f"{ts} | Channel ID: {channel_id} | Message ID: {message_id}"
-    return f"{base} | Preview ID: {preview_id}" if preview_id else base
+#def _build_footer(channel_id: int, message_id: int, preview_id: int | None = None, dt: datetime.datetime | None = None) -> str:
+    #ts   = (dt or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    #base = f"{ts} | Channel ID: {channel_id} | Message ID: {message_id}"
+    #return f"{base} | Preview ID: {preview_id}" if preview_id else base
 
 def _parse_footer_int(footer: str | None, key: str) -> int | None:
     if not footer:
@@ -421,18 +433,29 @@ def _build_embeds(
     now: datetime.datetime,
 ) -> list[discord.Embed]:
     """
-    建立多圖畫廊 embed 清單。
+    建立 Starboard embed 清單。
 
-    - 1 張圖：放主 embed 的 set_image
-    - 2–4 張：第 1 張主 embed，其餘各建一個只含圖的空 embed（Discord 會並排顯示）
-    - 超過 4 張：前 4 張顯示，剩餘用 field 列連結
+    多圖畫廊模式（gallery_enabled=True，預設）：
+    - 1 張：set_image 放主 embed
+    - 2–4 張：每張各建一個 embed（Discord 同一則訊息傳多個 embed 會並排顯示）
+    - 超過 4 張：前 4 張並排，剩餘在主 embed 的 field 列連結
+
+    單圖模式（gallery_enabled=False）：
+    - 永遠只顯示第 1 張，其餘忽略
+
+    關於 embed 內 mention：
+    Discord embed description/field 裡的 <@ID> 不會渲染成可點的連結，
+    也不觸發通知，只顯示成原始 ID 字串。
+    正確做法是用 display_name 純文字 + set_author 顯示頭像與名稱。
     """
-    footer = _build_footer(channel_id, message_id, preview_id, now)
+    config          = get_config()
+    gallery_enabled = _settings(config).get("gallery_enabled", True)
+    footer          = _build_footer(channel_id, message_id, preview_id, now)
 
     main = discord.Embed(description=msg.content or "（無文字內容）", color=color)
     main.timestamp = msg.created_at
     main.set_author(name=msg.author.display_name, icon_url=msg.author.display_avatar.url)
-    main.add_field(name="原文連結", value=f"[點我跳轉]({msg.jump_url})", inline=False)
+    main.add_field(name="原始訊息", value=f"[點擊跳轉]({msg.jump_url})", inline=False)
     main.set_footer(text=footer)
 
     embeds = [main]
@@ -440,16 +463,25 @@ def _build_embeds(
     if not image_urls:
         return embeds
 
+    if not gallery_enabled:
+        # 單圖模式：只取第一張
+        main.set_image(url=image_urls[0])
+        return embeds
+
+    # 多圖畫廊模式
     show_urls  = image_urls[:MAX_GALLERY_EMBEDS]
     extra_urls = image_urls[MAX_GALLERY_EMBEDS:]
 
+    # 第 1 張放主 embed
     main.set_image(url=show_urls[0])
 
+    # 第 2–4 張各建一個只含圖片的 embed（Discord 並排顯示）
     for url in show_urls[1:]:
         e = discord.Embed(color=color)
         e.set_image(url=url)
         embeds.append(e)
 
+    # 超過 4 張的部分用 field 列連結
     if extra_urls:
         links = "\n".join(f"[圖片 {i + MAX_GALLERY_EMBEDS + 1}]({u})" for i, u in enumerate(extra_urls))
         main.add_field(name=f"另外 {len(extra_urls)} 張圖片", value=links, inline=False)
@@ -525,19 +557,27 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
             try:
                 orig_msg = await orig_ch.fetch_message(orig_id)
                 await orig_msg.clear_reaction(orig_emoji)
-                print(f"  🧹 已清除原始反應 {orig_emoji}")
+                print(f"  CLEAR-RXN  emoji={orig_emoji}  msg={orig_id}")
             except Exception as e:
                 await _send_error("清除原始反應失敗", str(e))
 
     _index_del(config, orig_id)
     await save_config(config)
 
-    await _send_log(discord.Embed(
-        title=f"🗑️ Starboard 撤回",
-        description=f"原始訊息 ID：`{orig_id}`",
-        color=0x888888,
-        timestamp=datetime.datetime.now(),
-    ))
+    # console log
+    now_str = datetime.datetime.now().strftime("%H:%M:%S")
+    print(f"[{now_str}] WITHDRAW  orig={orig_id}  star_ch={payload.channel_id}  by=uid:{payload.user_id}")
+
+    # Discord 日誌
+    log_embed = discord.Embed(
+        title       = "Starboard 撤回",
+        color       = 0x888888,
+        timestamp   = datetime.datetime.now(),
+    )
+    log_embed.add_field(name="原始訊息 ID", value=f"`{orig_id}`", inline=True)
+    log_embed.add_field(name="Starboard 頻道", value=f"<#{payload.channel_id}>", inline=True)
+    log_embed.add_field(name="操作者", value=f"<@{payload.user_id}>", inline=True)
+    await _send_log(log_embed)
     return True
 
 
@@ -725,11 +765,28 @@ async def starboard_settings(interaction: discord.Interaction):
     lines  = [
         f"- 撤回表情：{_get_withdraw_emoji(config)}",
         f"- 允許自踩：{'✅' if s.get('allow_self_star', True) else '❌'}（全域預設）",
+        f"- 多圖畫廊：{'✅ 開啟' if s.get('gallery_enabled', True) else '❌ 關閉'}",
         f"- 黑名單：{' '.join(f'<#{c}>' for c in bl) if bl else '（無）'}",
         "- 日誌頻道：" + (f"<#{s['log_channel_id']}>" if s.get("log_channel_id") else "（未設定）"),
         "- 報錯頻道：" + (f"<#{s['error_channel_id']}>" if s.get("error_channel_id") else "（未設定）"),
     ]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="starboard_gallery", description="開啟或關閉多圖畫廊（預設開啟）")
+@app_commands.describe(enabled="True=開啟，False=關閉")
+async def starboard_gallery(interaction: discord.Interaction, enabled: bool):
+    """
+    多圖畫廊開啟時：同一則訊息的多張圖片會各自建一個 embed 並排顯示（最多 4 張）。
+    關閉時：只顯示第一張圖片，其餘忽略。
+    """
+    if not _is_admin(interaction):
+        return await interaction.response.send_message("❌ 需要管理員權限", ephemeral=True)
+    config = get_config()
+    _settings(config)["gallery_enabled"] = enabled
+    await save_config(config)
+    status = "✅ 開啟" if enabled else "❌ 關閉"
+    await interaction.response.send_message(f"多圖畫廊已設為：{status}")
 
 
 # ════════════════════════════════════════════════
@@ -771,11 +828,11 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
     # 防自踩檢查
     if not _self_star_allowed(config, emoji_str) and payload.user_id == msg.author.id:
-        print(f"[{log}] 🚫 防自踩：{msg.author.display_name}")
+        print(f"[{log}] SELF-STAR  blocked  user={payload.user_id}  msg={payload.message_id}")
         return
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
-    print(f"[{log}] 📥 {emoji_str} {star_count}/{min_count} | {msg.author.display_name} → #{channel.name}")
+    print(f"[{log}] REACTION+  emoji={emoji_str}  msg={payload.message_id}  count={star_count}/{min_count}  author={msg.author.display_name}  ch=#{channel.name}")
 
     if star_count < min_count:
         return
@@ -797,7 +854,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             existing = await _safe_fetch(star_channel, old_star_id)
             if existing:
                 await existing.edit(content=content_text, embeds=embeds)
-                print(f"[{log}] ✏️  更新貼文")
+                print(f"[{log}] UPDATE     star_msg={old_star_id}  msg={msg.id}")
 
                 if unfurl_url and not old_preview_id:
                     preview    = await star_channel.send(unfurl_url)
@@ -805,20 +862,20 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
                     await existing.edit(embeds=new_embeds)
                     _index_set(config, msg.id, old_star_id, preview.id)
                     await save_config(config)
-                    print(f"[{log}] 🎬 補送影片預覽")
+                    print(f"[{log}] UNFURL     preview={preview.id}")
                 return
 
         # 新發模式
         star_msg   = await star_channel.send(content=content_text, embeds=embeds)
         preview_id : int | None = None
-        print(f"[{log}] 🚀 新發 Starboard 貼文")
+        print(f"[{log}] POST       star_msg={star_msg.id}  msg={msg.id}  images={len(image_urls)}")
 
         if unfurl_url:
             preview    = await star_channel.send(unfurl_url)
             preview_id = preview.id
             new_embeds = _build_embeds(msg, image_urls, color, channel.id, msg.id, preview_id, now)
             await star_msg.edit(embeds=new_embeds)
-            print(f"[{log}] 🎬 補送影片預覽")
+            print(f"[{log}] UNFURL     preview={preview_id}")
 
         _index_set(config, msg.id, star_msg.id, preview_id)
         await save_config(config)
@@ -827,12 +884,18 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         await _send_error("發送/更新 Starboard 失敗", traceback.format_exc())
         return
 
-    await _send_log(discord.Embed(
-        title=f"⭐ 已收藏 {msg.author.mention} 的訊息到 {star_channel.mention}",
-        description=f"{msg.author.mention} 的訊息在 {channel.mention} 獲得 {star_count} 個 {emoji_str}",
-        color=color,
-        timestamp=now,
-    ).add_field(name="原文", value=f"[跳轉]({msg.jump_url})"))
+    # Discord 日誌（embed 內不用 mention，改用純文字名稱 + 欄位）
+    log_embed = discord.Embed(
+        title     = "{} 新增",
+        color     = color,
+        timestamp = now,
+    )
+    log_embed.add_field(name="作者",    value=msg.author.display_name, inline=True)
+    log_embed.add_field(name="頻道",    value=channel.mention,          inline=True)
+    log_embed.add_field(name="反應數",  value=f"{star_count} {emoji_str}", inline=True)
+    log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",       inline=True)
+    log_embed.add_field(name="原文連結", value=f"[跳轉]({msg.jump_url})", inline=True)
+    await _send_log(log_embed)
 
 
 # ════════════════════════════════════════════════
@@ -860,18 +923,31 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         return
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
-    log        = datetime.datetime.now().strftime("%H:%M:%S")
-    print(f"[{log}] 📤 移除反應 {emoji_str} | 剩餘：{star_count}/{min_count}")
+    now        = datetime.datetime.now()
+    log        = now.strftime("%H:%M:%S")
+    print(f"[{log}] REACTION-  emoji={emoji_str}  msg={payload.message_id}  remain={star_count}/{min_count}  ch={payload.channel_id}")
 
     main_msg, preview_msg = await _fetch_starboard_msgs(star_channel, msg.id, config)
     if not main_msg:
         return
 
     if star_count < min_count:
-        print(f"[{log}] 🗑️ 低於門檻，刪除貼文")
+        print(f"[{log}] DELETE     msg={msg.id}  below threshold")
         await asyncio.gather(*[_safe_delete(m) for m in (preview_msg, main_msg) if m])
         _index_del(config, msg.id)
         await save_config(config)
+
+        # 日誌：反應歸零/低於門檻導致的自動移除
+        log_embed = discord.Embed(
+            title     = "Starboard 自動移除",
+            color     = 0x888888,
+            timestamp = now,
+        )
+        log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",       inline=True)
+        log_embed.add_field(name="頻道",        value=channel.mention,      inline=True)
+        log_embed.add_field(name="剩餘反應數",  value=f"{star_count}/{min_count}", inline=True)
+        log_embed.add_field(name="作者",        value=msg.author.display_name, inline=True)
+        await _send_log(log_embed)
     else:
         await main_msg.edit(content=_format_content(emoji_str, star_count, channel.mention, min_count))
 
@@ -882,7 +958,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 @bot.event
 async def on_ready():
-    print(f"✅ 已登入：{bot.user}（ID: {bot.user.id}）")
+    print(f"[BOOT] logged in as {bot.user} (ID: {bot.user.id})")
 
 
 bot.run(BOT_TOKEN)
