@@ -1,8 +1,8 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v3                       ║
+║                    Multi-Starboard Bot  v3.1                       ║
 ╠══════════════════════════════════════════════════════════════════╣
-║  v3 修正項目                                                      ║
+║  v3.1 修正項目                                                      ║
 ║  ・console log 改為結構化格式（EVENT  key=val），含訊息/頻道 ID    ║
 ║  ・移除反應導致自動下榜時，補發日誌到 Discord 日誌頻道             ║
 ║  ・embed 內不再使用 mention（Discord 限制，改用純文字名稱）        ║
@@ -156,8 +156,24 @@ def _write_json(data: dict) -> None:
 def _index_get(config: dict, orig_id: int) -> dict | None:
     return config[INDEX_KEY].get(str(orig_id))
 
-def _index_set(config: dict, orig_id: int, star_id: int, preview_id: int | None) -> None:
-    config[INDEX_KEY][str(orig_id)] = {"star_id": star_id, "preview_id": preview_id}
+def _index_set(
+    config: dict,
+    orig_id: int,
+    star_id: int,
+    extra_ids: list[int],       # 按順序：[unfurl_id, img2_id, img3_id, ...]
+) -> None:
+    """
+    寫入 index。
+
+    extra_ids 按發送順序儲存所有「主貼文以外」的附屬訊息 ID：
+      index 0 = unfurl 連結那則（若有）
+      index 1+ = 圖二、圖三……的獨立訊息（若有）
+    刪除時直接全部清掉，不需要分辨類型。
+    """
+    config[INDEX_KEY][str(orig_id)] = {
+        "star_id":   star_id,
+        "extra_ids": extra_ids,   # 取代舊的 preview_id（單一 int）
+    }
 
 def _index_del(config: dict, orig_id: int) -> None:
     config[INDEX_KEY].pop(str(orig_id), None)
@@ -167,23 +183,29 @@ async def _fetch_starboard_msgs(
     star_channel: discord.TextChannel,
     orig_id: int,
     config: dict,
-) -> tuple[discord.Message | None, discord.Message | None]:
+) -> tuple[discord.Message | None, list[discord.Message]]:
     """
-    平行 fetch 主貼文與 preview 訊息，減少等待時間。
-    回傳 (main_msg, preview_msg)。
+    平行 fetch 主貼文與所有附屬訊息。
+    回傳 (main_msg, extra_msgs)。
+    extra_msgs 順序與 extra_ids 相同（unfurl 在前，圖二以後在後）。
     """
     entry = _index_get(config, orig_id)
     if not entry:
-        return None, None
+        return None, []
 
-    tasks = [_safe_fetch(star_channel, entry["star_id"])]
-    if entry.get("preview_id"):
-        tasks.append(_safe_fetch(star_channel, entry["preview_id"]))
+    star_id   = entry["star_id"]
+    extra_ids = entry.get("extra_ids") or []
 
-    results    = await asyncio.gather(*tasks)
+    # 向後相容舊格式（preview_id 單一 int）
+    if not extra_ids and entry.get("preview_id"):
+        extra_ids = [entry["preview_id"]]
+
+    tasks   = [_safe_fetch(star_channel, star_id)] + [_safe_fetch(star_channel, eid) for eid in extra_ids]
+    results = await asyncio.gather(*tasks)
+
     main_msg   = results[0]
-    preview_msg= results[1] if len(results) > 1 else None
-    return main_msg, preview_msg
+    extra_msgs = [m for m in results[1:] if m is not None]
+    return main_msg, extra_msgs
 
 
 async def _safe_fetch(channel: discord.TextChannel, msg_id: int) -> discord.Message | None:
@@ -387,15 +409,26 @@ async def _wait_for_images(
 
 
 # ════════════════════════════════════════════════
-# 工具：Footer 格式化 & 解析 （因 Footer 最後的時間好像是自帶的無法更改，故先註解掉）
+# 工具：Footer 格式化 & 解析
 # ════════════════════════════════════════════════
 # 格式（時間永遠第一）：
-#   {時間} | Channel ID: {頻道ID} | Message ID: {訊息ID} [| Preview ID: {預覽ID}]
+#   {時間} | Channel ID: {頻道ID} | Message ID: {訊息ID} [| Extra IDs: id1,id2,...]
+#
+# Extra IDs 逗號分隔，順序對應實際訊息順序：
+#   index 0 = unfurl 那則（若有）
+#   index 1+ = 圖二、圖三……的獨立訊息
 
-#def _build_footer(channel_id: int, message_id: int, preview_id: int | None = None, dt: datetime.datetime | None = None) -> str:
-    #ts   = (dt or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
-    #base = f"{ts} | Channel ID: {channel_id} | Message ID: {message_id}"
-    #return f"{base} | Preview ID: {preview_id}" if preview_id else base
+def _build_footer(
+    channel_id: int,
+    message_id: int,
+    extra_ids: list[int] | None = None,
+    dt: datetime.datetime | None = None,
+) -> str:
+    ts   = (dt or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    base = f"{ts} | Channel ID: {channel_id} | Message ID: {message_id}"
+    if extra_ids:
+        return f"{base} | Extra IDs: {','.join(str(i) for i in extra_ids)}"
+    return base
 
 def _parse_footer_int(footer: str | None, key: str) -> int | None:
     if not footer:
@@ -405,7 +438,19 @@ def _parse_footer_int(footer: str | None, key: str) -> int | None:
 
 def _parse_channel_id(f: str | None) -> int | None: return _parse_footer_int(f, "Channel ID")
 def _parse_message_id(f: str | None) -> int | None: return _parse_footer_int(f, "Message ID")
-def _parse_preview_id(f: str | None) -> int | None: return _parse_footer_int(f, "Preview ID")
+
+def _parse_extra_ids(footer: str | None) -> list[int]:
+    """從 footer 解析 Extra IDs 欄位，回傳 list[int]（找不到回傳空 list）。
+    同時向後相容舊格式的 Preview ID 單一值。"""
+    if not footer:
+        return []
+    # 新格式：Extra IDs: 123,456,789
+    m = re.search(r"Extra IDs:\s*([\d,]+)", footer)
+    if m:
+        return [int(x) for x in m.group(1).split(",") if x.strip().isdigit()]
+    # 舊格式向後相容：Preview ID: 123
+    m = re.search(r"Preview ID:\s*(\d+)", footer)
+    return [int(m.group(1))] if m else []
 
 def _get_footer_text(msg: discord.Message) -> str | None:
     if msg.embeds and msg.embeds[0].footer:
@@ -417,10 +462,34 @@ def _get_footer_text(msg: discord.Message) -> str | None:
 # 工具：Starboard 貼文格式化
 # ════════════════════════════════════════════════
 
-def _format_content(emoji_str: str, star_count: int, channel_mention: str, min_count: int) -> str:
-    if min_count == 1 and star_count == 1:
-        return f"{emoji_str} | {channel_mention}"
-    return f"{emoji_str} **{star_count}** | {channel_mention}"
+def _format_content(
+    emoji_str: str,
+    star_count: int,
+    channel_mention: str,
+    min_count: int,
+    image_count: int = 0,
+    has_video: bool = False,
+) -> str:
+    """
+    產生 Starboard 貼文第一行文字。
+
+    格式：{emoji} [count |] {channel} [| 含 N 張圖] [| 含影片]
+
+    image_count / has_video 在更新數字時（on_raw_reaction_remove）不傳，
+    保持預設值 0 / False，避免需要重新 fetch 原始訊息。
+    數字更新路徑下媒體標示會消失，是可接受的取捨——
+    若要保留需要額外儲存媒體 metadata，超出目前架構範圍。
+    """
+    count_part  = "" if (min_count == 1 and star_count == 1) else f" **{star_count}**"
+    media_parts = []
+    if image_count > 1:
+        media_parts.append(f"含 {image_count} 張圖")
+    elif image_count == 1:
+        pass   # 單張不提示，避免廢話
+    if has_video:
+        media_parts.append("含影片")
+    media_str = "  |  " + "  ·  ".join(media_parts) if media_parts else ""
+    return f"{emoji_str}{count_part}  |  {channel_mention}{media_str}"
 
 
 def _build_embeds(
@@ -429,33 +498,35 @@ def _build_embeds(
     color: int,
     channel_id: int,
     message_id: int,
-    preview_id: int | None,
+    extra_ids: list[int],
     now: datetime.datetime,
+    has_unfurl: bool = False,
 ) -> list[discord.Embed]:
     """
-    建立 Starboard embed 清單。
+    建立主貼文的 embed 清單。
 
-    多圖畫廊模式（gallery_enabled=True，預設）：
-    - 1 張：set_image 放主 embed
-    - 2–4 張：每張各建一個 embed（Discord 同一則訊息傳多個 embed 會並排顯示）
-    - 超過 4 張：前 4 張並排，剩餘在主 embed 的 field 列連結
+    有 unfurl 時的順序設計：
+      訊息一（本函數負責）：主 embed，只含圖一
+      訊息二：unfurl 連結          ← 由呼叫方送出
+      訊息三+：圖二、圖三……       ← 由呼叫方送出
+    這樣 Discord 頻道中的視覺順序就是：原文 → unfurl → 圖二 → 圖三…
 
-    單圖模式（gallery_enabled=False）：
-    - 永遠只顯示第 1 張，其餘忽略
+    無 unfurl 時（純圖片附件，沒有影片連結）：
+      所有圖片並排在同一則訊息的 embeds 陣列裡（最多 4 張）。
 
-    關於 embed 內 mention：
-    Discord embed description/field 裡的 <@ID> 不會渲染成可點的連結，
-    也不觸發通知，只顯示成原始 ID 字串。
-    正確做法是用 display_name 純文字 + set_author 顯示頭像與名稱。
+    gallery_enabled=False：永遠只顯示第一張。
+
+    extra_ids：所有附屬訊息 ID（unfurl + 圖二以後），供 footer 記錄。
     """
     config          = get_config()
     gallery_enabled = _settings(config).get("gallery_enabled", True)
-    footer          = _build_footer(channel_id, message_id, preview_id, now)
+    # footer 記錄所有附屬訊息 ID（以空格分隔，方便解析）
+    footer          = _build_footer(channel_id, message_id, extra_ids, now)
 
     main = discord.Embed(description=msg.content or "（無文字內容）", color=color)
     main.timestamp = msg.created_at
     main.set_author(name=msg.author.display_name, icon_url=msg.author.display_avatar.url)
-    main.add_field(name="原始訊息", value=f"[點擊跳轉]({msg.jump_url})", inline=False)
+    main.add_field(name="原文連結", value=f"[點我跳轉]({msg.jump_url})", inline=False)
     main.set_footer(text=footer)
 
     embeds = [main]
@@ -464,24 +535,24 @@ def _build_embeds(
         return embeds
 
     if not gallery_enabled:
-        # 單圖模式：只取第一張
         main.set_image(url=image_urls[0])
         return embeds
 
-    # 多圖畫廊模式
+    if has_unfurl:
+        # 有 unfurl：主貼文只放圖一，圖二以後由呼叫方作為獨立訊息送出
+        main.set_image(url=image_urls[0])
+        return embeds
+
+    # 無 unfurl：全部並排在同一則訊息（最多 4 張）
     show_urls  = image_urls[:MAX_GALLERY_EMBEDS]
     extra_urls = image_urls[MAX_GALLERY_EMBEDS:]
 
-    # 第 1 張放主 embed
     main.set_image(url=show_urls[0])
-
-    # 第 2–4 張各建一個只含圖片的 embed（Discord 並排顯示）
     for url in show_urls[1:]:
         e = discord.Embed(color=color)
         e.set_image(url=url)
         embeds.append(e)
 
-    # 超過 4 張的部分用 field 列連結
     if extra_urls:
         links = "\n".join(f"[圖片 {i + MAX_GALLERY_EMBEDS + 1}]({u})" for i, u in enumerate(extra_urls))
         main.add_field(name=f"另外 {len(extra_urls)} 張圖片", value=links, inline=False)
@@ -525,7 +596,7 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
     except Exception:
         return True
 
-    # 推斷 orig_id：按主貼文或按 preview 都要能找到
+    # 推斷 orig_id：按主貼文或任何附屬訊息（unfurl/圖片）都要能找到
     orig_id: int | None = None
 
     footer = _get_footer_text(reacted_msg)
@@ -533,18 +604,23 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
         orig_id = _parse_message_id(footer)
 
     if orig_id is None:
+        # 被按的是附屬訊息（unfurl 或圖二以後）→ 從 index 反查
         for raw_id, entry in config[INDEX_KEY].items():
-            if entry.get("preview_id") == payload.message_id:
+            extra_ids = entry.get("extra_ids") or []
+            # 向後相容舊格式
+            if not extra_ids and entry.get("preview_id"):
+                extra_ids = [entry["preview_id"]]
+            if payload.message_id in extra_ids:
                 orig_id = int(raw_id)
                 break
 
     if orig_id is None:
         return True
 
-    main_msg, preview_msg = await _fetch_starboard_msgs(star_channel, orig_id, config)
+    main_msg, extra_msgs = await _fetch_starboard_msgs(star_channel, orig_id, config)
 
-    # 平行刪除
-    await asyncio.gather(*[_safe_delete(m) for m in (preview_msg, main_msg) if m])
+    # 平行刪除主貼文與所有附屬訊息
+    await asyncio.gather(*[_safe_delete(m) for m in ([main_msg] + extra_msgs) if m])
 
     # 清除原始反應（需 Manage Messages 權限）
     orig_emoji      = _get_emoji_for_channel(config, payload.channel_id)
@@ -570,14 +646,13 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
 
     # Discord 日誌
     log_embed = discord.Embed(
-        title       = "Starboard 撤回",
+        title       = f"撤回自 {star_channel.mention}",
         color       = 0x888888,
         timestamp   = datetime.datetime.now(),
     )
-    log_embed.add_field(name="原始訊息 ID", value=f"`{orig_id}`", inline=True)
-    log_embed.add_field(name="Starboard 頻道", value=f"<#{payload.channel_id}>", inline=True)
     log_embed.add_field(name="操作者", value=f"<@{payload.user_id}>", inline=True)
     await _send_log(log_embed)
+    log_embed.add_field(name="原始訊息 ID", value=f"`{orig_id}`", inline=True)    
     return True
 
 
@@ -842,59 +917,90 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
     unfurl_url = _extract_unfurl_url(msg) if _has_video_media(msg) else None
 
-    old_entry      = _index_get(config, msg.id)
-    old_star_id    = old_entry["star_id"]    if old_entry else None
-    old_preview_id = old_entry["preview_id"] if old_entry else None
+    old_entry    = _index_get(config, msg.id)
+    old_star_id  = old_entry["star_id"]   if old_entry else None
+    old_extra_ids: list[int] = (old_entry.get("extra_ids") or []) if old_entry else []
+    # 向後相容
+    if not old_extra_ids and old_entry and old_entry.get("preview_id"):
+        old_extra_ids = [old_entry["preview_id"]]
 
-    content_text = _format_content(emoji_str, star_count, channel.mention, min_count)
-    embeds       = _build_embeds(msg, image_urls, color, channel.id, msg.id, old_preview_id, now)
+    # 圖二以後（gallery + unfurl 時才需要獨立送出）
+    gallery_enabled = _settings(config).get("gallery_enabled", True)
+    tail_image_urls: list[str] = []
+    if gallery_enabled and unfurl_url and len(image_urls) > 1:
+        tail_image_urls = image_urls[1:]   # 圖二、圖三……
+
+    content_text = _format_content(
+        emoji_str, star_count, channel.mention, min_count,
+        image_count=len(image_urls),
+        has_video=bool(unfurl_url),
+    )
+    embeds = _build_embeds(
+        msg, image_urls, color, channel.id, msg.id,
+        extra_ids=old_extra_ids,
+        now=now,
+        has_unfurl=bool(unfurl_url),
+    )
 
     try:
         if old_star_id:
+            # ── 更新模式 ──
             existing = await _safe_fetch(star_channel, old_star_id)
             if existing:
                 await existing.edit(content=content_text, embeds=embeds)
                 print(f"[{log}] UPDATE     star_msg={old_star_id}  msg={msg.id}")
-
-                if unfurl_url and not old_preview_id:
-                    preview    = await star_channel.send(unfurl_url)
-                    new_embeds = _build_embeds(msg, image_urls, color, channel.id, msg.id, preview.id, now)
-                    await existing.edit(embeds=new_embeds)
-                    _index_set(config, msg.id, old_star_id, preview.id)
-                    await save_config(config)
-                    print(f"[{log}] UNFURL     preview={preview.id}")
+                # 數字更新不重建附屬訊息（避免重複送出），直接 return
                 return
 
-        # 新發模式
-        star_msg   = await star_channel.send(content=content_text, embeds=embeds)
-        preview_id : int | None = None
+        # ── 新發模式 ──
+        # 步驟一：主貼文（embed 含圖一，footer 的 extra_ids 等補完後再 edit 回來）
+        star_msg = await star_channel.send(content=content_text, embeds=embeds)
         print(f"[{log}] POST       star_msg={star_msg.id}  msg={msg.id}  images={len(image_urls)}")
 
-        if unfurl_url:
-            preview    = await star_channel.send(unfurl_url)
-            preview_id = preview.id
-            new_embeds = _build_embeds(msg, image_urls, color, channel.id, msg.id, preview_id, now)
-            await star_msg.edit(embeds=new_embeds)
-            print(f"[{log}] UNFURL     preview={preview_id}")
+        extra_ids: list[int] = []
 
-        _index_set(config, msg.id, star_msg.id, preview_id)
+        # 步驟二：unfurl（若有）
+        if unfurl_url:
+            unfurl_msg = await star_channel.send(unfurl_url)
+            extra_ids.append(unfurl_msg.id)
+            print(f"[{log}] UNFURL     id={unfurl_msg.id}")
+
+        # 步驟三：圖二、圖三……（有 unfurl 且多圖時，逐一送出）
+        for i, url in enumerate(tail_image_urls):
+            img_embed = discord.Embed(color=color)
+            img_embed.set_image(url=url)
+            img_msg = await star_channel.send(embed=img_embed)
+            extra_ids.append(img_msg.id)
+            print(f"[{log}] IMG        idx={i+2}  id={img_msg.id}")
+
+        # 步驟四：把 extra_ids 寫回主貼文的 footer
+        if extra_ids:
+            final_embeds = _build_embeds(
+                msg, image_urls, color, channel.id, msg.id,
+                extra_ids=extra_ids,
+                now=now,
+                has_unfurl=bool(unfurl_url),
+            )
+            await star_msg.edit(embeds=final_embeds)
+
+        _index_set(config, msg.id, star_msg.id, extra_ids)
         await save_config(config)
 
     except Exception:
         await _send_error("發送/更新 Starboard 失敗", traceback.format_exc())
         return
 
-    # Discord 日誌（embed 內不用 mention，改用純文字名稱 + 欄位）
+    # Discord 日誌
     log_embed = discord.Embed(
-        title     = "{} 新增",
+        title     = f"新增至 {star_channel.mention}",
         color     = color,
         timestamp = now,
     )
-    log_embed.add_field(name="作者",    value=msg.author.display_name, inline=True)
-    log_embed.add_field(name="頻道",    value=channel.mention,          inline=True)
-    log_embed.add_field(name="反應數",  value=f"{star_count} {emoji_str}", inline=True)
-    log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",       inline=True)
-    log_embed.add_field(name="原文連結", value=f"[跳轉]({msg.jump_url})", inline=True)
+    log_embed.add_field(name="作者",        value=msg.author.display_name,     inline=True)
+    log_embed.add_field(name="來源頻道",    value=channel.mention,              inline=True)
+    log_embed.add_field(name="反應數",      value=f"{star_count} {emoji_str}", inline=True)
+    log_embed.add_field(name="原文連結",    value=f"[點擊跳轉]({msg.jump_url})",   inline=True)
+    log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",               inline=True)
     await _send_log(log_embed)
 
 
@@ -927,26 +1033,27 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     log        = now.strftime("%H:%M:%S")
     print(f"[{log}] REACTION-  emoji={emoji_str}  msg={payload.message_id}  remain={star_count}/{min_count}  ch={payload.channel_id}")
 
-    main_msg, preview_msg = await _fetch_starboard_msgs(star_channel, msg.id, config)
+    main_msg, extra_msgs = await _fetch_starboard_msgs(star_channel, msg.id, config)
     if not main_msg:
         return
 
     if star_count < min_count:
-        print(f"[{log}] DELETE     msg={msg.id}  below threshold")
-        await asyncio.gather(*[_safe_delete(m) for m in (preview_msg, main_msg) if m])
+        print(f"[{log}] DELETE     msg={msg.id}  below threshold  extras={len(extra_msgs)}")
+        await asyncio.gather(*[_safe_delete(m) for m in ([main_msg] + extra_msgs) if m])
         _index_del(config, msg.id)
         await save_config(config)
 
         # 日誌：反應歸零/低於門檻導致的自動移除
         log_embed = discord.Embed(
-            title     = "Starboard 自動移除",
+            title     = f"自動移除自 {star_channel.mention}",
             color     = 0x888888,
             timestamp = now,
         )
-        log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",       inline=True)
+        log_embed.add_field(name="作者",        value=msg.author.display_name, inline=True)
         log_embed.add_field(name="頻道",        value=channel.mention,      inline=True)
         log_embed.add_field(name="剩餘反應數",  value=f"{star_count}/{min_count}", inline=True)
-        log_embed.add_field(name="作者",        value=msg.author.display_name, inline=True)
+        log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",       
+        inline=True)
         await _send_log(log_embed)
     else:
         await main_msg.edit(content=_format_content(emoji_str, star_count, channel.mention, min_count))
