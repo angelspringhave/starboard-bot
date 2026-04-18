@@ -1,14 +1,14 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v3.1                       ║
+║                    Multi-Starboard Bot  v3.2                     ║
 ╠══════════════════════════════════════════════════════════════════╣
-║  v3.1 修正項目                                                      ║
-║  ・console log 改為結構化格式（EVENT  key=val），含訊息/頻道 ID    ║
-║  ・移除反應導致自動下榜時，補發日誌到 Discord 日誌頻道             ║
-║  ・embed 內不再使用 mention（Discord 限制，改用純文字名稱）        ║
-║  ・多圖畫廊修正：所有 embed 圖片都正確收集（含 fxtwitter 多圖）   ║
-║  ・多圖畫廊新增全域開關（/starboard_gallery，預設開啟）            ║
-║  ・修正 _collect_image_urls 的 content_type fallback 邏輯錯誤     ║
+║  v3.2 修正項目                                                    ║
+║  ・console log 改為結構化格式（EVENT  key=val），含訊息/頻道 ID     ║
+║  ・移除反應導致自動下榜時，補發日誌到 Discord 日誌頻道               ║
+║  ・embed 內不再使用 mention（Discord 限制，改用純文字名稱）         ║
+║  ・多圖畫廊修正：所有 embed 圖片都正確收集（含 fxtwitter 多圖）      ║
+║  ・多圖畫廊新增全域開關（/starboard_gallery，預設開啟）             ║
+║  ・修正 _collect_image_urls 的 content_type fallback 邏輯錯誤      ║
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
@@ -325,12 +325,18 @@ def _get_color(config: dict, emoji_str: str) -> int:
 
 def _has_video_media(msg: discord.Message) -> bool:
     """
-    檢查影片附件或影片連結。
-    故意不看 embed.video：fxtwitter 靜態圖也帶此欄位，會誤觸發。
+    判斷訊息是否含有影片，用於決定是否補送 unfurl。
+
+    ⚠️ 連結比對先用 _URL_RE 抓出所有 http/https URL，再對每個 URL 做網域比對。
+       舊版用 any(d in msg.content ...) 是對整個 content 字串做 substring 比對，
+       只要訊息文字出現「twitter」這個詞就誤觸發，與連結無關。
     """
     if any((a.content_type or "").lower().startswith("video/") for a in msg.attachments):
         return True
-    return any(d in (msg.content or "").lower() for d in _VIDEO_DOMAINS)
+    for m in _URL_RE.finditer(msg.content or ""):
+        if any(d in m.group(0).lower() for d in _VIDEO_DOMAINS):
+            return True
+    return False
 
 def _extract_unfurl_url(msg: discord.Message) -> str | None:
     """取得最適合 unfurl 的單一 URL（影片附件優先，其次連結）。"""
@@ -411,21 +417,18 @@ async def _wait_for_images(
 # ════════════════════════════════════════════════
 # 工具：Footer 格式化 & 解析
 # ════════════════════════════════════════════════
-# 格式（時間永遠第一）：
-#   {時間} | Channel ID: {頻道ID} | Message ID: {訊息ID} [| Extra IDs: id1,id2,...]
+# 格式：Channel ID: {頻道ID} | Message ID: {訊息ID} [| Extra IDs: id1,id2,...]
 #
-# Extra IDs 逗號分隔，順序對應實際訊息順序：
-#   index 0 = unfurl 那則（若有）
-#   index 1+ = 圖二、圖三……的獨立訊息
+# 時間不放 footer——embed.timestamp 已讓 Discord 在右下角顯示原文時間，
+# footer 重複放時間字串反而雜亂。
 
 def _build_footer(
     channel_id: int,
     message_id: int,
     extra_ids: list[int] | None = None,
-    dt: datetime.datetime | None = None,
+    dt: datetime.datetime | None = None,   # 保留參數避免改動所有呼叫處，但不再使用
 ) -> str:
-    ts   = (dt or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
-    base = f"{ts} | Channel ID: {channel_id} | Message ID: {message_id}"
+    base = f"Channel ID: {channel_id} | Message ID: {message_id}"
     if extra_ids:
         return f"{base} | Extra IDs: {','.join(str(i) for i in extra_ids)}"
     return base
@@ -456,6 +459,13 @@ def _get_footer_text(msg: discord.Message) -> str | None:
     if msg.embeds and msg.embeds[0].footer:
         return msg.embeds[0].footer.text
     return None
+
+
+def _msg_url(guild_id: int | None, channel_id: int, message_id: int) -> str:
+    """Discord 訊息直連。guild_id 未知時退回 ch=.../msg=... 純文字。"""
+    if guild_id:
+        return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+    return f"ch={channel_id}/msg={message_id}"
 
 
 # ════════════════════════════════════════════════
@@ -633,7 +643,7 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
             try:
                 orig_msg = await orig_ch.fetch_message(orig_id)
                 await orig_msg.clear_reaction(orig_emoji)
-                print(f"  CLEAR-RXN  emoji={orig_emoji}  msg={orig_id}")
+                print(f"  CLEAR-RXN  emoji={orig_emoji}  {orig_msg.jump_url}")
             except Exception as e:
                 await _send_error("清除原始反應失敗", str(e))
 
@@ -642,17 +652,17 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
 
     # console log
     now_str = datetime.datetime.now().strftime("%H:%M:%S")
-    print(f"[{now_str}] WITHDRAW  orig={orig_id}  star_ch={payload.channel_id}  by=uid:{payload.user_id}")
+    print(f"[{now_str}] WITHDRAW  orig={_msg_url(payload.guild_id, orig_channel_id or payload.channel_id, orig_id)}  by=uid:{payload.user_id}")
 
-    # Discord 日誌
+    # Discord 日誌（注意：所有 field 必須在 _send_log 之前加完）
     log_embed = discord.Embed(
-        title       = f"撤回自 {star_channel.mention}",
-        color       = 0x888888,
-        timestamp   = datetime.datetime.now(),
+        title     = f"撤回自 {star_channel.mention}",
+        color     = 0x888888,
+        timestamp = datetime.datetime.now(),
     )
-    log_embed.add_field(name="操作者", value=f"<@{payload.user_id}>", inline=True)
+    log_embed.add_field(name="操作者",      value=f"<@{payload.user_id}>", inline=True)
+    log_embed.add_field(name="原始訊息 ID", value=f"`{orig_id}`",         inline=True)
     await _send_log(log_embed)
-    log_embed.add_field(name="原始訊息 ID", value=f"`{orig_id}`", inline=True)    
     return True
 
 
@@ -903,11 +913,11 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
     # 防自踩檢查
     if not _self_star_allowed(config, emoji_str) and payload.user_id == msg.author.id:
-        print(f"[{log}] SELF-STAR  blocked  user={payload.user_id}  msg={payload.message_id}")
+        print(f"[{log}] SELF-STAR  blocked  user={payload.user_id}  {msg.jump_url}")
         return
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
-    print(f"[{log}] REACTION+  emoji={emoji_str}  msg={payload.message_id}  count={star_count}/{min_count}  author={msg.author.display_name}  ch=#{channel.name}")
+    print(f"[{log}] REACTION+  emoji={emoji_str}  count={star_count}/{min_count}  author={msg.author.display_name}  {msg.jump_url}")
 
     if star_count < min_count:
         return
@@ -948,14 +958,14 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             existing = await _safe_fetch(star_channel, old_star_id)
             if existing:
                 await existing.edit(content=content_text, embeds=embeds)
-                print(f"[{log}] UPDATE     star_msg={old_star_id}  msg={msg.id}")
+                print(f"[{log}] UPDATE     {_msg_url(payload.guild_id, star_channel_id, old_star_id)}")
                 # 數字更新不重建附屬訊息（避免重複送出），直接 return
                 return
 
         # ── 新發模式 ──
         # 步驟一：主貼文（embed 含圖一，footer 的 extra_ids 等補完後再 edit 回來）
         star_msg = await star_channel.send(content=content_text, embeds=embeds)
-        print(f"[{log}] POST       star_msg={star_msg.id}  msg={msg.id}  images={len(image_urls)}")
+        print(f"[{log}] POST       {_msg_url(payload.guild_id, star_channel_id, star_msg.id)}  images={len(image_urls)}")
 
         extra_ids: list[int] = []
 
@@ -963,7 +973,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         if unfurl_url:
             unfurl_msg = await star_channel.send(unfurl_url)
             extra_ids.append(unfurl_msg.id)
-            print(f"[{log}] UNFURL     id={unfurl_msg.id}")
+            print(f"[{log}] UNFURL     {_msg_url(payload.guild_id, star_channel_id, unfurl_msg.id)}")
 
         # 步驟三：圖二、圖三……（有 unfurl 且多圖時，逐一送出）
         for i, url in enumerate(tail_image_urls):
@@ -971,7 +981,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             img_embed.set_image(url=url)
             img_msg = await star_channel.send(embed=img_embed)
             extra_ids.append(img_msg.id)
-            print(f"[{log}] IMG        idx={i+2}  id={img_msg.id}")
+            print(f"[{log}] IMG        idx={i+2}  {_msg_url(payload.guild_id, star_channel_id, img_msg.id)}")
 
         # 步驟四：把 extra_ids 寫回主貼文的 footer
         if extra_ids:
@@ -1031,14 +1041,15 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
     now        = datetime.datetime.now()
     log        = now.strftime("%H:%M:%S")
-    print(f"[{log}] REACTION-  emoji={emoji_str}  msg={payload.message_id}  remain={star_count}/{min_count}  ch={payload.channel_id}")
+    print(f"[{log}] REACTION-  emoji={emoji_str}  remain={star_count}/{min_count}  {msg.jump_url}")
 
     main_msg, extra_msgs = await _fetch_starboard_msgs(star_channel, msg.id, config)
     if not main_msg:
         return
 
     if star_count < min_count:
-        print(f"[{log}] DELETE     msg={msg.id}  below threshold  extras={len(extra_msgs)}")
+        star_url = _msg_url(payload.guild_id, star_channel_id, main_msg.id)
+        print(f"[{log}] DELETE     {star_url}  extras={len(extra_msgs)}")
         await asyncio.gather(*[_safe_delete(m) for m in ([main_msg] + extra_msgs) if m])
         _index_del(config, msg.id)
         await save_config(config)
@@ -1049,11 +1060,10 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
             color     = 0x888888,
             timestamp = now,
         )
-        log_embed.add_field(name="作者",        value=msg.author.display_name, inline=True)
-        log_embed.add_field(name="頻道",        value=channel.mention,      inline=True)
-        log_embed.add_field(name="剩餘反應數",  value=f"{star_count}/{min_count}", inline=True)
-        log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",       
-        inline=True)
+        log_embed.add_field(name="作者",        value=msg.author.display_name,      inline=True)
+        log_embed.add_field(name="頻道",        value=channel.mention,               inline=True)
+        log_embed.add_field(name="剩餘反應數",  value=f"{star_count}/{min_count}",   inline=True)
+        log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",                 inline=True)
         await _send_log(log_embed)
     else:
         await main_msg.edit(content=_format_content(emoji_str, star_count, channel.mention, min_count))
