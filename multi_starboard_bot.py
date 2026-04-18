@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v3.2.1                   ║
+║                    Multi-Starboard Bot  v3.2.2                   ║
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
@@ -43,15 +43,15 @@ MAX_GALLERY_EMBEDS     = 4               # embed 最多顯示幾張圖（Discord
 
 _URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 
-_VIDEO_DOMAINS = (
-    "fxtwitter.com", "vxtwitter.com",
-    "x.com", "twitter.com",
+# 「幾乎必定是影片」的網域——貼出連結本身就代表有影片要播放。
+# fxtwitter / vxtwitter / twitter / x.com / reddit 等平台的連結
+# 可能是純文字或圖片推文，不在這裡，改由 embed.video 動態判斷。
+_ALWAYS_VIDEO_DOMAINS = (
     "youtu.be", "youtube.com", "m.youtube.com",
     "tiktok.com", "vm.tiktok.com",
-    "instagram.com", "www.instagram.com",
-    "reddit.com", "v.redd.it",
     "clips.twitch.tv", "twitch.tv", "kick.com",
-    "streamable.com", "gfycat.com", "tenor.com",
+    "streamable.com", "gfycat.com",
+    "v.redd.it",        # reddit 影片直連（非 reddit.com 貼文）
 )
 
 # ════════════════════════════════════════════════
@@ -317,28 +317,64 @@ def _get_color(config: dict, emoji_str: str) -> int:
 
 def _has_video_media(msg: discord.Message) -> bool:
     """
-    判斷訊息是否含有影片，用於決定是否補送 unfurl。
+    判斷訊息是否含有需要 unfurl 的影片。
 
-    ⚠️ 連結比對先用 _URL_RE 抓出所有 http/https URL，再對每個 URL 做網域比對。
-       舊版用 any(d in msg.content ...) 是對整個 content 字串做 substring 比對，
-       只要訊息文字出現「twitter」這個詞就誤觸發，與連結無關。
+    三個來源，任一成立就回傳 True：
+    1. 直接上傳的影片附件（content_type: video/）
+    2. 訊息 URL 屬於「幾乎必定是影片」的網域（YouTube、TikTok 等）
+    3. Discord 已展開的 embed 中有 video 欄位
+       → fxtwitter 影片推文 Discord 展開後 embed.video 會有值，
+         純圖或純文字推文則不會，這樣才能準確區分。
+
+    ⚠️ fxtwitter / twitter / reddit 不放進網域白名單，
+       因為這些連結可能是文字或圖片，不一定是影片。
     """
+    # 來源 1：影片附件
     if any((a.content_type or "").lower().startswith("video/") for a in msg.attachments):
         return True
+
+    # 來源 2：URL 屬於必定是影片的網域
     for m in _URL_RE.finditer(msg.content or ""):
-        if any(d in m.group(0).lower() for d in _VIDEO_DOMAINS):
+        if any(d in m.group(0).lower() for d in _ALWAYS_VIDEO_DOMAINS):
             return True
+
+    # 來源 3：Discord embed 已偵測到影片（適用 fxtwitter 影片推文等）
+    for e in msg.embeds:
+        try:
+            if e.video and e.video.url:
+                return True
+        except Exception:
+            continue
+
     return False
 
+
 def _extract_unfurl_url(msg: discord.Message) -> str | None:
-    """取得最適合 unfurl 的單一 URL（影片附件優先，其次連結）。"""
+    """
+    取得最適合補送 unfurl 的單一 URL。
+
+    優先順序：
+    1. 影片附件直接用附件 URL
+    2. 訊息文字中第一個屬於必定影片網域的 URL
+    3. 訊息文字中第一個 http/https URL（fxtwitter 影片推文走這條，
+       Discord 展開後 embed.video 有值但連結本身還是要靠原始 URL 拿）
+    """
+    # 來源 1：影片附件
     for a in msg.attachments:
         if (a.content_type or "").lower().startswith("video/"):
             return a.url
+
+    # 來源 2 & 3：從訊息文字取第一個 URL
+    # 先找必定是影片的網域，找不到就取第一個任意 URL（給 fxtwitter 等用）
+    first_url: str | None = None
     for m in _URL_RE.finditer(msg.content or ""):
-        if any(d in m.group(0).lower() for d in _VIDEO_DOMAINS):
-            return m.group(0)
-    return None
+        url = m.group(0)
+        if first_url is None:
+            first_url = url
+        if any(d in url.lower() for d in _ALWAYS_VIDEO_DOMAINS):
+            return url   # 必定是影片的網域，優先回傳
+
+    return first_url   # 回傳第一個 URL（可能是 fxtwitter 等），或 None
 
 def _collect_image_urls(msg: discord.Message) -> list[str]:
     """
@@ -1000,7 +1036,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     log_embed = discord.Embed(
         title       = f"新增至 {star_channel.mention}",
         description = (
-            f"**傳訊者** {msg.author.display_name}\n"
+            f"**作者** {msg.author.display_name}\n"
             f"**來源** {channel.mention}\n"
             f"**反應** {star_count} {emoji_str}\n"
             f"**原訊息** [點擊跳轉]({msg.jump_url})\n"
@@ -1059,7 +1095,7 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
                 f"**傳訊者** {msg.author.display_name}\n"
                 f"**來源** {channel.mention}\n"
                 f"**反應** {star_count}/{min_count} {emoji_str}\n"
-                f"**原訊息** [點擊跳轉]({msg.jump_url}\n)"
+                f"**原訊息** [點擊跳轉]({msg.jump_url})\n"
                 f"**原訊息ID** `{msg.id}`"
             ),
             color     = 0x888888,
