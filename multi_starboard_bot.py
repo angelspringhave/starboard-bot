@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v3.2.1                     ║
+║                    Multi-Starboard Bot  v3.2.1                   ║
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
@@ -1000,7 +1000,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     log_embed = discord.Embed(
         title       = f"新增至 {star_channel.mention}",
         description = (
-            f"**作者** {msg.author.display_name}\n"
+            f"**傳訊者** {msg.author.display_name}\n"
             f"**來源** {channel.mention}\n"
             f"**反應** {star_count} {emoji_str}\n"
             f"**原訊息** [點擊跳轉]({msg.jump_url})\n"
@@ -1056,10 +1056,10 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
         log_embed = discord.Embed(
             title       = f"自動移除自 {star_channel.mention}",
             description = (
-                f"**作者** {msg.author.display_name}\n"
+                f"**傳訊者** {msg.author.display_name}\n"
                 f"**來源** {channel.mention}\n"
                 f"**反應** {star_count}/{min_count} {emoji_str}\n"
-                f"**原訊息** [點擊跳轉]({msg.jump_url})"
+                f"**原訊息** [點擊跳轉]({msg.jump_url}\n)"
                 f"**原訊息ID** `{msg.id}`"
             ),
             color     = 0x888888,
