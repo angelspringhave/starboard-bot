@@ -1,14 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v3.2                     ║
-╠══════════════════════════════════════════════════════════════════╣
-║  v3.2 修正項目                                                    ║
-║  ・console log 改為結構化格式（EVENT  key=val），含訊息/頻道 ID     ║
-║  ・移除反應導致自動下榜時，補發日誌到 Discord 日誌頻道               ║
-║  ・embed 內不再使用 mention（Discord 限制，改用純文字名稱）         ║
-║  ・多圖畫廊修正：所有 embed 圖片都正確收集（含 fxtwitter 多圖）      ║
-║  ・多圖畫廊新增全域開關（/starboard_gallery，預設開啟）             ║
-║  ・修正 _collect_image_urls 的 content_type fallback 邏輯錯誤      ║
+║                    Multi-Starboard Bot  v3.2.1                     ║
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
@@ -419,7 +411,7 @@ async def _wait_for_images(
 # ════════════════════════════════════════════════
 # 格式：Channel ID: {頻道ID} | Message ID: {訊息ID} [| Extra IDs: id1,id2,...]
 #
-# 時間不放 footer——embed.timestamp 已讓 Discord 在右下角顯示原文時間，
+# 時間不放 footer——embed.timestamp 已讓 Discord 在右下角顯示原訊息時間，
 # footer 重複放時間字串反而雜亂。
 
 def _build_footer(
@@ -519,7 +511,7 @@ def _build_embeds(
       訊息一（本函數負責）：主 embed，只含圖一
       訊息二：unfurl 連結          ← 由呼叫方送出
       訊息三+：圖二、圖三……       ← 由呼叫方送出
-    這樣 Discord 頻道中的視覺順序就是：原文 → unfurl → 圖二 → 圖三…
+    這樣 Discord 頻道中的視覺順序就是：原訊息 → unfurl → 圖二 → 圖三…
 
     無 unfurl 時（純圖片附件，沒有影片連結）：
       所有圖片並排在同一則訊息的 embeds 陣列裡（最多 4 張）。
@@ -536,7 +528,7 @@ def _build_embeds(
     main = discord.Embed(description=msg.content or "（無文字內容）", color=color)
     main.timestamp = msg.created_at
     main.set_author(name=msg.author.display_name, icon_url=msg.author.display_avatar.url)
-    main.add_field(name="原文連結", value=f"[點我跳轉]({msg.jump_url})", inline=False)
+    main.add_field(name="原訊息", value=f"[點擊跳轉]({msg.jump_url})", inline=False)
     main.set_footer(text=footer)
 
     embeds = [main]
@@ -654,14 +646,18 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
     now_str = datetime.datetime.now().strftime("%H:%M:%S")
     print(f"[{now_str}] WITHDRAW  orig={_msg_url(payload.guild_id, orig_channel_id or payload.channel_id, orig_id)}  by=uid:{payload.user_id}")
 
-    # Discord 日誌（注意：所有 field 必須在 _send_log 之前加完）
+    # Discord 日誌
+    orig_url = _msg_url(payload.guild_id, orig_channel_id or payload.channel_id, orig_id)
     log_embed = discord.Embed(
-        title     = f"撤回自 {star_channel.mention}",
+        title       = f"撤回自 {star_channel.mention}",
+        description = (
+            f"**操作者** <@{payload.user_id}>\n"
+            f"**原訊息** [點擊跳轉]({orig_url})\n"
+            f"**原訊息ID** `{orig_id}`"
+        ),
         color     = 0x888888,
         timestamp = datetime.datetime.now(),
     )
-    log_embed.add_field(name="操作者",      value=f"<@{payload.user_id}>", inline=True)
-    log_embed.add_field(name="原始訊息 ID", value=f"`{orig_id}`",         inline=True)
     await _send_log(log_embed)
     return True
 
@@ -1002,15 +998,17 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
     # Discord 日誌
     log_embed = discord.Embed(
-        title     = f"新增至 {star_channel.mention}",
+        title       = f"新增至 {star_channel.mention}",
+        description = (
+            f"**作者** {msg.author.display_name}\n"
+            f"**來源** {channel.mention}\n"
+            f"**反應** {star_count} {emoji_str}\n"
+            f"**原訊息** [點擊跳轉]({msg.jump_url})\n"
+            f"**原訊息ID** `{msg.id}`"
+        ),
         color     = color,
         timestamp = now,
     )
-    log_embed.add_field(name="作者",        value=msg.author.display_name,     inline=True)
-    log_embed.add_field(name="來源頻道",    value=channel.mention,              inline=True)
-    log_embed.add_field(name="反應數",      value=f"{star_count} {emoji_str}", inline=True)
-    log_embed.add_field(name="原文連結",    value=f"[點擊跳轉]({msg.jump_url})",   inline=True)
-    log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",               inline=True)
     await _send_log(log_embed)
 
 
@@ -1056,14 +1054,17 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
         # 日誌：反應歸零/低於門檻導致的自動移除
         log_embed = discord.Embed(
-            title     = f"自動移除自 {star_channel.mention}",
+            title       = f"自動移除自 {star_channel.mention}",
+            description = (
+                f"**作者** {msg.author.display_name}\n"
+                f"**來源** {channel.mention}\n"
+                f"**反應** {star_count}/{min_count} {emoji_str}\n"
+                f"**原訊息** [點擊跳轉]({msg.jump_url})"
+                f"**原訊息ID** `{msg.id}`"
+            ),
             color     = 0x888888,
             timestamp = now,
         )
-        log_embed.add_field(name="作者",        value=msg.author.display_name,      inline=True)
-        log_embed.add_field(name="頻道",        value=channel.mention,               inline=True)
-        log_embed.add_field(name="剩餘反應數",  value=f"{star_count}/{min_count}",   inline=True)
-        log_embed.add_field(name="原始訊息 ID", value=f"`{msg.id}`",                 inline=True)
         await _send_log(log_embed)
     else:
         await main_msg.edit(content=_format_content(emoji_str, star_count, channel.mention, min_count))
