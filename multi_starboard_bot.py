@@ -1,6 +1,6 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
-║                    Multi-Starboard Bot  v3.2.2                   ║
+║                    Multi-Starboard Bot  v3.3                   ║
 ╚══════════════════════════════════════════════════════════════════╝
 """
 
@@ -10,11 +10,14 @@ import asyncio
 import datetime
 import io
 import json
+import mimetypes
 import os
 import re
 import sys
 import traceback
+from urllib.parse import urlparse
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -36,6 +39,7 @@ INDEX_KEY              = "__index__"     # {原始訊息ID(str): {"star_id": int
 DEFAULT_WITHDRAW_EMOJI = "👎"
 DEFAULT_COLOR          = 0xFFAC33
 MAX_GALLERY_EMBEDS     = 4               # embed 最多顯示幾張圖（Discord 限制）
+MAX_ARCHIVE_FILES      = 10              # Discord 單則訊息最多可附加的檔案數
 
 # ════════════════════════════════════════════════
 # Regex
@@ -53,6 +57,8 @@ _ALWAYS_VIDEO_DOMAINS = (
     "streamable.com", "gfycat.com",
     "v.redd.it",        # reddit 影片直連（非 reddit.com 貼文）
 )
+
+_FXTWITTER_DOMAINS = ("fxtwitter.com", "vxtwitter.com", "fixupx.com")
 
 # ════════════════════════════════════════════════
 # Config 快取 & 非同步 Lock
@@ -408,6 +414,71 @@ def _collect_image_urls(msg: discord.Message) -> list[str]:
                 continue
 
     return urls
+
+
+def _is_fxtwitter_message(msg: discord.Message) -> bool:
+    """只對 FixTweet 系列連結做媒體備份，避免改變一般 Starboard 的行為。"""
+    content = (msg.content or "").lower()
+    return any(domain in content for domain in _FXTWITTER_DOMAINS)
+
+
+def _collect_video_urls(msg: discord.Message) -> list[str]:
+    """取得 Discord 從 FixTweet 展開後提供的實際影片網址。"""
+    urls: list[str] = []
+    for attachment in msg.attachments:
+        if (attachment.content_type or "").lower().startswith("video/"):
+            urls.append(attachment.url)
+
+    for embed in msg.embeds:
+        try:
+            if embed.video and embed.video.url:
+                urls.append(embed.video.url)
+        except Exception:
+            continue
+    return urls
+
+
+def _media_filename(url: str, content_type: str | None, index: int) -> str:
+    """為重新上傳的媒體產生安全且有副檔名的檔名。"""
+    path_name = os.path.basename(urlparse(url).path)
+    extension = os.path.splitext(path_name)[1]
+    if not extension:
+        extension = mimetypes.guess_extension((content_type or "").split(";", 1)[0]) or ".bin"
+    return f"starboard-media-{index:02d}{extension[:10]}"
+
+
+async def _download_media_files(
+    urls: list[str],
+    max_file_size: int,
+) -> tuple[list[discord.File], list[str]]:
+    """下載媒體並轉成 Discord 附件；單檔超過伺服器上限時略過。"""
+    files: list[discord.File] = []
+    failures: list[str] = []
+    unique_urls = list(dict.fromkeys(urls))[:MAX_ARCHIVE_FILES]
+    timeout = aiohttp.ClientTimeout(total=30)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for index, url in enumerate(unique_urls, start=1):
+            try:
+                async with session.get(url, allow_redirects=True) as response:
+                    response.raise_for_status()
+                    if response.content_length is not None and response.content_length > max_file_size:
+                        failures.append(f"媒體 {index} 超過 {max_file_size // (1024 * 1024)} MB 上傳限制")
+                        continue
+
+                    data = await response.content.read(max_file_size + 1)
+                    if len(data) > max_file_size:
+                        failures.append(f"媒體 {index} 超過 {max_file_size // (1024 * 1024)} MB 上傳限制")
+                        continue
+
+                    filename = _media_filename(url, response.headers.get("Content-Type"), index)
+                    files.append(discord.File(io.BytesIO(data), filename=filename))
+            except Exception as exc:
+                failures.append(f"媒體 {index} 下載失敗：{type(exc).__name__}")
+
+    if len(urls) > MAX_ARCHIVE_FILES:
+        failures.append(f"僅備份前 {MAX_ARCHIVE_FILES} 個媒體檔")
+    return files, failures
 
 
 async def _wait_for_images(
@@ -966,11 +1037,11 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     if not old_extra_ids and old_entry and old_entry.get("preview_id"):
         old_extra_ids = [old_entry["preview_id"]]
 
-    # 圖二以後（gallery + unfurl 時才需要獨立送出）
-    gallery_enabled = _settings(config).get("gallery_enabled", True)
-    tail_image_urls: list[str] = []
-    if gallery_enabled and unfurl_url and len(image_urls) > 1:
-        tail_image_urls = image_urls[1:]   # 圖二、圖三……
+    # FixTweet 的 embed URL 會在原推文刪除後失效，因此上榜時把所有圖與影片
+    # 重新上傳至 Starboard。主 embed 仍保留，作為原始訊息當下的預覽。
+    archive_urls: list[str] = []
+    if _is_fxtwitter_message(msg):
+        archive_urls = image_urls + _collect_video_urls(msg)
 
     content_text = _format_content(
         emoji_str, star_count, channel.mention, min_count,
@@ -1007,13 +1078,23 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             extra_ids.append(unfurl_msg.id)
             print(f"[{log}] UNFURL     {_msg_url(payload.guild_id, star_channel_id, unfurl_msg.id)}")
 
-        # 步驟三：圖二、圖三……（有 unfurl 且多圖時，逐一送出）
-        for i, url in enumerate(tail_image_urls):
-            img_embed = discord.Embed(color=color)
-            img_embed.set_image(url=url)
-            img_msg = await star_channel.send(embed=img_embed)
-            extra_ids.append(img_msg.id)
-            print(f"[{log}] IMG        idx={i+2}  {_msg_url(payload.guild_id, star_channel_id, img_msg.id)}")
+        # 步驟三：FixTweet 所有圖片與影片都上傳成 Discord 附件。
+        # 這些檔案不依賴原推文／FixTweet 的 URL，日後原文刪除仍可查看。
+        if archive_urls:
+            max_file_size = int(star_channel.guild.filesize_limit)
+            archive_files, archive_failures = await _download_media_files(archive_urls, max_file_size)
+            if archive_files:
+                archive_msg = await star_channel.send(
+                    content="📦 媒體備份（原推文刪除後仍可觀看）",
+                    files=archive_files,
+                )
+                extra_ids.append(archive_msg.id)
+                print(
+                    f"[{log}] ARCHIVE    {_msg_url(payload.guild_id, star_channel_id, archive_msg.id)}"
+                    f"  files={len(archive_files)}"
+                )
+            for failure in archive_failures:
+                print(f"[{log}] ARCHIVE-SKIP  {failure}")
 
         # 步驟四：把 extra_ids 寫回主貼文的 footer
         if extra_ids:
