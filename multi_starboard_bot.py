@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import sys
+import tempfile
 import traceback
 from urllib.parse import urlparse
 
@@ -39,7 +40,26 @@ INDEX_KEY              = "__index__"     # {原始訊息ID(str): {"star_id": int
 DEFAULT_WITHDRAW_EMOJI = "👎"
 DEFAULT_COLOR          = 0xFFAC33
 MAX_GALLERY_EMBEDS     = 4               # embed 最多顯示幾張圖（Discord 限制）
-MAX_ARCHIVE_FILES      = 10              # Discord 單則訊息最多可附加的檔案數
+MAX_ARCHIVE_FILES      = 10              # 單則推文最多備份幾個媒體檔
+MAX_ARCHIVE_FILE_SIZE  = 25 * 1024 * 1024  # 25MB：獨立於伺服器實際上傳上限的硬上限，
+                                            # 避免 Boost 過的伺服器（上限可達 500MB）在
+                                            # 免費層小 VM 上下載/上傳超大檔案耗光頻寬與資源
+
+# 媒體下載暫存檔目錄——刻意放在專案資料夾底下而非系統預設的 tempfile 目錄，
+# 因為很多 Linux 發行版把 /tmp 掛載成 tmpfs（其實是用 RAM），
+# 免費層 VM 記憶體本來就吃緊，用 tmpfs 等於沒有把資料從記憶體移出去。
+# 放在專案資料夾則保證落在實際磁碟上。
+_TEMP_MEDIA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".starboard_tmp")
+os.makedirs(_TEMP_MEDIA_DIR, exist_ok=True)
+
+
+def _cleanup_temp_media_dir() -> None:
+    """清掉上次程式非正常結束（crash/kill）時來不及刪除的暫存媒體檔。"""
+    for name in os.listdir(_TEMP_MEDIA_DIR):
+        try:
+            os.remove(os.path.join(_TEMP_MEDIA_DIR, name))
+        except OSError:
+            pass
 
 # ════════════════════════════════════════════════
 # Regex
@@ -60,6 +80,15 @@ _ALWAYS_VIDEO_DOMAINS = (
 
 _FXTWITTER_DOMAINS = ("fxtwitter.com", "vxtwitter.com", "fixupx.com")
 
+# 下載媒體時偽裝成瀏覽器 User-Agent，避免 Twitter/X 的 CDN
+# 對預設的 aiohttp User-Agent 回傳 403。
+_DOWNLOAD_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+}
+
 # ════════════════════════════════════════════════
 # Config 快取 & 非同步 Lock
 # ════════════════════════════════════════════════
@@ -79,6 +108,7 @@ def _load_config_sync() -> dict:
                 "log_channel_id":   None,
                 "error_channel_id": None,
                 "gallery_enabled":  True,
+                "archive_enabled":  True,
             },
             INDEX_KEY: {},
         }
@@ -101,6 +131,7 @@ def _migrate(data: dict) -> None:
     s.setdefault("log_channel_id",   None)
     s.setdefault("error_channel_id", None)
     s.setdefault("gallery_enabled",  True)   # 多圖畫廊開關，預設開啟
+    s.setdefault("archive_enabled",  True)   # FixTweet 媒體備份開關，預設開啟（關閉可省頻寬）
 
     data.setdefault(INDEX_KEY, {})
 
@@ -219,9 +250,17 @@ async def _safe_fetch(channel: discord.TextChannel, msg_id: int) -> discord.Mess
 
 class MyBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!", intents=discord.Intents.all())
+        # 只申請實際用到的 intents，而非 Intents.all()。
+        # members/presences 這類特權 intent 會讓 Discord 針對伺服器內「每個成員」
+        # 的上下線、typing 等事件持續推播給 bot，在成員數多的伺服器會大幅增加
+        # gateway 流量與記憶體（member cache），對資源有限的 VM 不必要。
+        # message_content 是唯一需要的特權 intent（判斷訊息是否為 fxtwitter 連結）。
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
+        _cleanup_temp_media_dir()   # 清掉上次異常關閉可能留下的暫存檔
         get_config()   # 啟動時預熱快取
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
@@ -406,6 +445,8 @@ def _collect_image_urls(msg: discord.Message) -> list[str]:
     if not urls:
         for e in msg.embeds:
             try:
+                if e.video and e.video.url:
+                    continue   # 影片的封面縮圖不算圖片，避免跟影片備份重複
                 if e.image and e.image.url:
                     urls.append(e.image.url)
                 elif e.thumbnail and e.thumbnail.url:
@@ -431,8 +472,10 @@ def _collect_video_urls(msg: discord.Message) -> list[str]:
 
     for embed in msg.embeds:
         try:
-            if embed.video and embed.video.url:
-                urls.append(embed.video.url)
+            if embed.video:
+                url = embed.video.url or embed.video.proxy_url
+                if url:
+                    urls.append(url)
         except Exception:
             continue
     return urls
@@ -447,38 +490,100 @@ def _media_filename(url: str, content_type: str | None, index: int) -> str:
     return f"starboard-media-{index:02d}{extension[:10]}"
 
 
-async def _download_media_files(
+async def _archive_media(
+    star_channel: discord.TextChannel,
     urls: list[str],
     max_file_size: int,
-) -> tuple[list[discord.File], list[str]]:
-    """下載媒體並轉成 Discord 附件；單檔超過伺服器上限時略過。"""
-    files: list[discord.File] = []
+    guild_id: int | None,
+    log: str,
+) -> tuple[list[int], list[str]]:
+    """
+    逐一下載媒體、下載完立刻送出，而不是全部下載完才一次送出多附件訊息。
+
+    刻意不用「全部下載完存進 list 再一次送出」的寫法：
+    那樣同一時間會把整批檔案都留在記憶體裡，在記憶體有限的免費層 VM
+    （例如 e2-micro/f1-micro，常常只有 1GB 甚至更少 RAM）容易被系統 OOM Kill。
+    改成一次只處理一個檔案、送出後立刻釋放，尖峰記憶體只會有一個檔案的大小。
+
+    下載時也是用串流寫入暫存磁碟檔（見 _TEMP_MEDIA_DIR），而非整包讀進記憶體，
+    這樣即使單一媒體檔很大，記憶體用量也只會是幾十 KB 的串流緩衝區。
+    """
+    message_ids: list[int] = []
     failures: list[str] = []
     unique_urls = list(dict.fromkeys(urls))[:MAX_ARCHIVE_FILES]
-    timeout = aiohttp.ClientTimeout(total=30)
+    effective_max = min(max_file_size, MAX_ARCHIVE_FILE_SIZE)
+    timeout = aiohttp.ClientTimeout(total=60)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(timeout=timeout, headers=_DOWNLOAD_HEADERS) as session:
         for index, url in enumerate(unique_urls, start=1):
+            tmp_path: str | None = None
+            content_type: str | None = None
             try:
                 async with session.get(url, allow_redirects=True) as response:
-                    response.raise_for_status()
-                    if response.content_length is not None and response.content_length > max_file_size:
-                        failures.append(f"媒體 {index} 超過 {max_file_size // (1024 * 1024)} MB 上傳限制")
+                    if response.status != 200:
+                        failures.append(f"媒體 {index} 下載失敗：HTTP {response.status}")
+                        continue
+                    if response.content_length is not None and response.content_length > effective_max:
+                        failures.append(f"媒體 {index} 超過 {effective_max // (1024 * 1024)} MB 備份上限")
                         continue
 
-                    data = await response.content.read(max_file_size + 1)
-                    if len(data) > max_file_size:
-                        failures.append(f"媒體 {index} 超過 {max_file_size // (1024 * 1024)} MB 上傳限制")
+                    fd, tmp_path = tempfile.mkstemp(prefix="media-", dir=_TEMP_MEDIA_DIR)
+                    oversized = False
+                    with os.fdopen(fd, "wb") as f:
+                        async for chunk in response.content.iter_chunked(65536):
+                            f.write(chunk)
+                            if f.tell() > effective_max:
+                                oversized = True
+                                break
+
+                    if oversized:
+                        failures.append(f"媒體 {index} 超過 {effective_max // (1024 * 1024)} MB 備份上限")
+                        os.remove(tmp_path)
+                        tmp_path = None
                         continue
 
-                    filename = _media_filename(url, response.headers.get("Content-Type"), index)
-                    files.append(discord.File(io.BytesIO(data), filename=filename))
+                    content_type = response.headers.get("Content-Type")
             except Exception as exc:
                 failures.append(f"媒體 {index} 下載失敗：{type(exc).__name__}")
+                if tmp_path and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                continue
+
+            filename = _media_filename(url, content_type, index)
+            try:
+                archive_msg = await star_channel.send(
+                    content="📦 媒體備份（原推文刪除後仍可觀看）" if not message_ids else None,
+                    file=discord.File(tmp_path, filename=filename),
+                )
+                message_ids.append(archive_msg.id)
+                print(f"[{log}] ARCHIVE    {_msg_url(guild_id, star_channel.id, archive_msg.id)}  file={filename}")
+            except Exception as exc:
+                failures.append(f"媒體 {index} 上傳失敗：{type(exc).__name__}")
+            finally:
+                os.remove(tmp_path)
 
     if len(urls) > MAX_ARCHIVE_FILES:
         failures.append(f"僅備份前 {MAX_ARCHIVE_FILES} 個媒體檔")
-    return files, failures
+    return message_ids, failures
+
+
+def _media_fully_loaded(msg: discord.Message) -> bool:
+    """
+    判斷 embed 媒體是否已經載入完成（image 或 video 任一有值）。
+
+    刻意不看 thumbnail：影片推文的封面縮圖通常比 embed.video 更早出現，
+    若把 thumbnail 也當作「已載入」的訊號，會導致等待提前結束，
+    這時 embed.video 可能還是空的，_collect_video_urls() 就抓不到影片網址。
+    """
+    if msg.attachments:
+        return True
+    for e in msg.embeds:
+        try:
+            if (e.image and e.image.url) or (e.video and e.video.url):
+                return True
+        except Exception:
+            continue
+    return False
 
 
 async def _wait_for_images(
@@ -486,17 +591,16 @@ async def _wait_for_images(
     message_id: int,
 ) -> tuple[discord.Message, list[str]]:
     """
-    等待圖片 embed 載入，使用 Exponential Backoff。
+    等待圖片/影片 embed 載入，使用 Exponential Backoff。
 
     為什麼用指數退避：
     - 固定 sleep(2)*3 最多等 6 秒，但圖片可能 0.5 秒就好了
     - 指數退避第一次只等 1 秒，有圖就立刻回傳，沒圖再等 2 秒、4 秒
     - 最壞情況等 7 秒（1+2+4），比固定等法稍長但命中率更高
     """
-    msg  = await channel.fetch_message(message_id)
-    urls = _collect_image_urls(msg)
-    if urls:
-        return msg, urls
+    msg = await channel.fetch_message(message_id)
+    if _media_fully_loaded(msg):
+        return msg, _collect_image_urls(msg)
 
     delay = 1
     for _ in range(3):
@@ -506,11 +610,10 @@ async def _wait_for_images(
             msg = await channel.fetch_message(message_id)
         except Exception:
             break
-        urls = _collect_image_urls(msg)
-        if urls:
+        if _media_fully_loaded(msg):
             break
 
-    return msg, urls
+    return msg, _collect_image_urls(msg)
 
 
 # ════════════════════════════════════════════════
@@ -700,10 +803,12 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
     if not isinstance(star_channel, discord.TextChannel):
         return False
 
-    try:
-        reacted_msg = await star_channel.fetch_message(payload.message_id)
-    except Exception:
-        return True
+    reacted_msg = payload.cached_message
+    if reacted_msg is None:
+        try:
+            reacted_msg = await star_channel.fetch_message(payload.message_id)
+        except Exception:
+            return True
 
     # 推斷 orig_id：按主貼文或任何附屬訊息（unfurl/圖片）都要能找到
     orig_id: int | None = None
@@ -954,6 +1059,7 @@ async def starboard_settings(interaction: discord.Interaction):
         f"- 撤回表情：{_get_withdraw_emoji(config)}",
         f"- 允許自踩：{'✅' if s.get('allow_self_star', True) else '❌'}（全域預設）",
         f"- 多圖畫廊：{'✅ 開啟' if s.get('gallery_enabled', True) else '❌ 關閉'}",
+        f"- FixTweet 媒體備份：{'✅ 開啟' if s.get('archive_enabled', True) else '❌ 關閉'}",
         f"- 黑名單：{' '.join(f'<#{c}>' for c in bl) if bl else '（無）'}",
         "- 日誌頻道：" + (f"<#{s['log_channel_id']}>" if s.get("log_channel_id") else "（未設定）"),
         "- 報錯頻道：" + (f"<#{s['error_channel_id']}>" if s.get("error_channel_id") else "（未設定）"),
@@ -975,6 +1081,24 @@ async def starboard_gallery(interaction: discord.Interaction, enabled: bool):
     await save_config(config)
     status = "✅ 開啟" if enabled else "❌ 關閉"
     await interaction.response.send_message(f"多圖畫廊已設為：{status}")
+
+
+@bot.tree.command(name="starboard_archive", description="開啟或關閉 FixTweet 媒體備份（下載圖片/影片另存成附件）")
+@app_commands.describe(enabled="True=開啟，False=關閉")
+async def starboard_archive(interaction: discord.Interaction, enabled: bool):
+    """
+    媒體備份開啟時：FixTweet 系列連結（fxtwitter/vxtwitter/fixupx）上榜後，
+    會把圖片與影片下載並以附件形式重新上傳，原推文刪除後仍可觀看，
+    但會增加頻寬用量（下載 + 重新上傳）。
+    關閉時：只保留原本的 embed 連結預覽，不下載也不重新上傳，可節省頻寬。
+    """
+    if not _is_admin(interaction):
+        return await interaction.response.send_message("❌ 需要管理員權限", ephemeral=True)
+    config = get_config()
+    _settings(config)["archive_enabled"] = enabled
+    await save_config(config)
+    status = "✅ 開啟" if enabled else "❌ 關閉（節省頻寬）"
+    await interaction.response.send_message(f"FixTweet 媒體備份已設為：{status}")
 
 
 # ════════════════════════════════════════════════
@@ -1008,11 +1132,13 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     star_channel: discord.TextChannel = bot.get_channel(star_channel_id)
     channel: discord.TextChannel      = bot.get_channel(payload.channel_id)
 
-    try:
-        msg = await channel.fetch_message(payload.message_id)
-    except Exception as e:
-        await _send_error("fetch 原始訊息失敗", str(e))
-        return
+    msg = payload.cached_message
+    if msg is None:
+        try:
+            msg = await channel.fetch_message(payload.message_id)
+        except Exception as e:
+            await _send_error("fetch 原始訊息失敗", str(e))
+            return
 
     # 防自踩檢查
     if not _self_star_allowed(config, emoji_str) and payload.user_id == msg.author.id:
@@ -1040,7 +1166,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     # FixTweet 的 embed URL 會在原推文刪除後失效，因此上榜時把所有圖與影片
     # 重新上傳至 Starboard。主 embed 仍保留，作為原始訊息當下的預覽。
     archive_urls: list[str] = []
-    if _is_fxtwitter_message(msg):
+    if _is_fxtwitter_message(msg) and _settings(config).get("archive_enabled", True):
         archive_urls = image_urls + _collect_video_urls(msg)
 
     content_text = _format_content(
@@ -1082,19 +1208,17 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
         # 這些檔案不依賴原推文／FixTweet 的 URL，日後原文刪除仍可查看。
         if archive_urls:
             max_file_size = int(star_channel.guild.filesize_limit)
-            archive_files, archive_failures = await _download_media_files(archive_urls, max_file_size)
-            if archive_files:
-                archive_msg = await star_channel.send(
-                    content="📦 媒體備份（原推文刪除後仍可觀看）",
-                    files=archive_files,
-                )
-                extra_ids.append(archive_msg.id)
-                print(
-                    f"[{log}] ARCHIVE    {_msg_url(payload.guild_id, star_channel_id, archive_msg.id)}"
-                    f"  files={len(archive_files)}"
-                )
+            archive_msg_ids, archive_failures = await _archive_media(
+                star_channel, archive_urls, max_file_size, payload.guild_id, log,
+            )
+            extra_ids.extend(archive_msg_ids)
             for failure in archive_failures:
                 print(f"[{log}] ARCHIVE-SKIP  {failure}")
+            if archive_urls and not archive_msg_ids:
+                await _send_error(
+                    "媒體備份全部下載失敗",
+                    f"原訊息 {msg.jump_url}\n" + ("\n".join(archive_failures) or "無詳細原因"),
+                )
 
         # 步驟四：把 extra_ids 寫回主貼文的 footer
         if extra_ids:
@@ -1148,10 +1272,12 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     star_channel: discord.TextChannel = bot.get_channel(star_channel_id)
     channel: discord.TextChannel      = bot.get_channel(payload.channel_id)
 
-    try:
-        msg = await channel.fetch_message(payload.message_id)
-    except Exception:
-        return
+    msg = payload.cached_message
+    if msg is None:
+        try:
+            msg = await channel.fetch_message(payload.message_id)
+        except Exception:
+            return
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
     now        = datetime.datetime.now()
