@@ -190,6 +190,7 @@ def _index_set(
     orig_id: int,
     star_id: int,
     extra_ids: list[int],       # 按順序：[unfurl_id, img2_id, img3_id, ...]
+    emoji_str: str,
 ) -> None:
     """
     寫入 index。
@@ -198,10 +199,16 @@ def _index_set(
       index 0 = unfurl 連結那則（若有）
       index 1+ = 圖二、圖三……的獨立訊息（若有）
     刪除時直接全部清掉，不需要分辨類型。
+
+    emoji_str 記錄「當初是用哪個 emoji 上榜的」——撤回時要靠這個知道該去
+    原始訊息清哪個 emoji 的反應。不能單靠 Starboard 頻道 ID 反推，因為
+    同一個頻道可能同時被兩個不同 emoji 設定共用（例如 /starboard_add 設定
+    ✍️ 和 🎷 都指到同一個頻道），這時反推會猜錯 emoji。
     """
     config[INDEX_KEY][str(orig_id)] = {
         "star_id":   star_id,
         "extra_ids": extra_ids,   # 取代舊的 preview_id（單一 int）
+        "emoji":     emoji_str,
     }
 
 def _index_del(config: dict, orig_id: int) -> None:
@@ -863,7 +870,16 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
     await asyncio.gather(*[_safe_delete(m) for m in ([main_msg] + extra_msgs) if m])
 
     # 清除原始反應（需 Manage Messages 權限）
-    orig_emoji      = _get_emoji_for_channel(config, payload.channel_id)
+    # 優先用 index 裡記錄的「當初實際用哪個 emoji 上榜」，
+    # 而不是用頻道 ID 反推——因為兩個不同 emoji 設定可能共用同一個
+    # Starboard 頻道（例如 ✍️ 和 🎷 都指到同一頻道），反推會猜錯 emoji，
+    # 導致 clear_reaction 對著錯的 emoji 呼叫而失敗（Unknown Emoji）。
+    # 舊格式的 index 項目沒有這個欄位時，才 fallback 回原本的反推方式。
+    index_entry_before_del = _index_get(config, orig_id)
+    orig_emoji = (
+        (index_entry_before_del or {}).get("emoji")
+        or _get_emoji_for_channel(config, payload.channel_id)
+    )
     footer_text     = _get_footer_text(main_msg) if main_msg else footer
     orig_channel_id = _parse_channel_id(footer_text)
 
@@ -1254,7 +1270,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
             )
             await star_msg.edit(embeds=final_embeds)
 
-        _index_set(config, msg.id, star_msg.id, extra_ids)
+        _index_set(config, msg.id, star_msg.id, extra_ids, emoji_str)
         await save_config(config)
 
     except Exception:
