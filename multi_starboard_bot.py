@@ -498,33 +498,36 @@ async def _archive_media(
     log: str,
 ) -> tuple[list[int], list[str]]:
     """
-    逐一下載媒體、下載完立刻送出，而不是全部下載完才一次送出多附件訊息。
+    下載媒體並以附件形式重新上傳。
 
-    刻意不用「全部下載完存進 list 再一次送出」的寫法：
-    那樣同一時間會把整批檔案都留在記憶體裡，在記憶體有限的免費層 VM
-    （例如 e2-micro/f1-micro，常常只有 1GB 甚至更少 RAM）容易被系統 OOM Kill。
-    改成一次只處理一個檔案、送出後立刻釋放，尖峰記憶體只會有一個檔案的大小。
-
-    下載時也是用串流寫入暫存磁碟檔（見 _TEMP_MEDIA_DIR），而非整包讀進記憶體，
-    這樣即使單一媒體檔很大，記憶體用量也只會是幾十 KB 的串流緩衝區。
+    分兩階段：
+    1. 逐一下載，直接串流寫入磁碟暫存檔（見 _TEMP_MEDIA_DIR），不整包讀進記憶體。
+       這是真正解決記憶體問題的部分——用 io.BytesIO 整包讀進記憶體才會讓尖峰
+       用量隨檔案大小/數量增加，在免費層小 VM（如 e2-micro/f1-micro）容易 OOM。
+       磁碟暫存檔沒有這個問題，因為 discord.File 用路徑上傳時是用串流方式
+       從磁碟讀取送出，不會整包塞進記憶體。
+    2. 把下載好的檔案盡量合併成同一則訊息送出（附件總大小不超過該伺服器單則
+       訊息的上傳上限才合併），只有真的遇到大量大檔案時才自動拆成下一則。
+       這樣一般 1~4 張圖的推文仍然只會有一則「⬇ 媒體備份」訊息，不會像
+       每個檔案都各自一則那樣把頻道洗版。
     """
-    message_ids: list[int] = []
     failures: list[str] = []
     unique_urls = list(dict.fromkeys(urls))[:MAX_ARCHIVE_FILES]
-    effective_max = min(max_file_size, MAX_ARCHIVE_FILE_SIZE)
+    per_file_max = min(max_file_size, MAX_ARCHIVE_FILE_SIZE)
     timeout = aiohttp.ClientTimeout(total=60)
 
+    # 階段一：下載（串流寫入磁碟）
+    downloaded: list[tuple[str, str, int]] = []   # (tmp_path, filename, size)
     async with aiohttp.ClientSession(timeout=timeout, headers=_DOWNLOAD_HEADERS) as session:
         for index, url in enumerate(unique_urls, start=1):
             tmp_path: str | None = None
-            content_type: str | None = None
             try:
                 async with session.get(url, allow_redirects=True) as response:
                     if response.status != 200:
                         failures.append(f"媒體 {index} 下載失敗：HTTP {response.status}")
                         continue
-                    if response.content_length is not None and response.content_length > effective_max:
-                        failures.append(f"媒體 {index} 超過 {effective_max // (1024 * 1024)} MB 備份上限")
+                    if response.content_length is not None and response.content_length > per_file_max:
+                        failures.append(f"媒體 {index} 超過 {per_file_max // (1024 * 1024)} MB 備份上限")
                         continue
 
                     fd, tmp_path = tempfile.mkstemp(prefix="media-", dir=_TEMP_MEDIA_DIR)
@@ -532,14 +535,13 @@ async def _archive_media(
                     with os.fdopen(fd, "wb") as f:
                         async for chunk in response.content.iter_chunked(65536):
                             f.write(chunk)
-                            if f.tell() > effective_max:
+                            if f.tell() > per_file_max:
                                 oversized = True
                                 break
 
                     if oversized:
-                        failures.append(f"媒體 {index} 超過 {effective_max // (1024 * 1024)} MB 備份上限")
+                        failures.append(f"媒體 {index} 超過 {per_file_max // (1024 * 1024)} MB 備份上限")
                         os.remove(tmp_path)
-                        tmp_path = None
                         continue
 
                     content_type = response.headers.get("Content-Type")
@@ -549,21 +551,47 @@ async def _archive_media(
                     os.remove(tmp_path)
                 continue
 
+            size = os.path.getsize(tmp_path)
             filename = _media_filename(url, content_type, index)
-            try:
-                archive_msg = await star_channel.send(
-                    content="📦 媒體備份（原推文刪除後仍可觀看）" if not message_ids else None,
-                    file=discord.File(tmp_path, filename=filename),
-                )
-                message_ids.append(archive_msg.id)
-                print(f"[{log}] ARCHIVE    {_msg_url(guild_id, star_channel.id, archive_msg.id)}  file={filename}")
-            except Exception as exc:
-                failures.append(f"媒體 {index} 上傳失敗：{type(exc).__name__}")
-            finally:
-                os.remove(tmp_path)
+            downloaded.append((tmp_path, filename, size))
 
     if len(urls) > MAX_ARCHIVE_FILES:
         failures.append(f"僅備份前 {MAX_ARCHIVE_FILES} 個媒體檔")
+
+    # 階段二：依「附件總大小不超過該伺服器單則訊息上傳上限」分批送出
+    message_ids: list[int] = []
+    batch: list[tuple[str, str]] = []
+    batch_size = 0
+
+    async def flush() -> None:
+        nonlocal batch, batch_size
+        if not batch:
+            return
+        try:
+            archive_msg = await star_channel.send(
+                content="⬇ 媒體備份（原推文刪除後仍可查看）" if not message_ids else None,
+                files=[discord.File(p, filename=fn) for p, fn in batch],
+            )
+            message_ids.append(archive_msg.id)
+            print(
+                f"[{log}] ARCHIVE    {_msg_url(guild_id, star_channel.id, archive_msg.id)}"
+                f"  files={len(batch)}"
+            )
+        except Exception as exc:
+            failures.append(f"上傳失敗：{type(exc).__name__}")
+        finally:
+            for p, _ in batch:
+                os.remove(p)
+            batch = []
+            batch_size = 0
+
+    for tmp_path, filename, size in downloaded:
+        if batch and (batch_size + size > max_file_size or len(batch) >= 10):
+            await flush()
+        batch.append((tmp_path, filename))
+        batch_size += size
+    await flush()
+
     return message_ids, failures
 
 
@@ -803,12 +831,10 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
     if not isinstance(star_channel, discord.TextChannel):
         return False
 
-    reacted_msg = payload.cached_message
-    if reacted_msg is None:
-        try:
-            reacted_msg = await star_channel.fetch_message(payload.message_id)
-        except Exception:
-            return True
+    try:
+        reacted_msg = await star_channel.fetch_message(payload.message_id)
+    except Exception:
+        return True
 
     # 推斷 orig_id：按主貼文或任何附屬訊息（unfurl/圖片）都要能找到
     orig_id: int | None = None
@@ -1132,13 +1158,11 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     star_channel: discord.TextChannel = bot.get_channel(star_channel_id)
     channel: discord.TextChannel      = bot.get_channel(payload.channel_id)
 
-    msg = payload.cached_message
-    if msg is None:
-        try:
-            msg = await channel.fetch_message(payload.message_id)
-        except Exception as e:
-            await _send_error("fetch 原始訊息失敗", str(e))
-            return
+    try:
+        msg = await channel.fetch_message(payload.message_id)
+    except Exception as e:
+        await _send_error("fetch 原始訊息失敗", str(e))
+        return
 
     # 防自踩檢查
     if not _self_star_allowed(config, emoji_str) and payload.user_id == msg.author.id:
@@ -1272,12 +1296,10 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
     star_channel: discord.TextChannel = bot.get_channel(star_channel_id)
     channel: discord.TextChannel      = bot.get_channel(payload.channel_id)
 
-    msg = payload.cached_message
-    if msg is None:
-        try:
-            msg = await channel.fetch_message(payload.message_id)
-        except Exception:
-            return
+    try:
+        msg = await channel.fetch_message(payload.message_id)
+    except Exception:
+        return
 
     star_count = sum(r.count for r in msg.reactions if str(r.emoji) == emoji_str)
     now        = datetime.datetime.now()
