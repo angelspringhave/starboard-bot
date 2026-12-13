@@ -40,7 +40,9 @@ INDEX_KEY              = "__index__"     # {原始訊息ID(str): {"star_id": int
 DEFAULT_WITHDRAW_EMOJI = "👎"
 DEFAULT_COLOR          = 0xFFAC33
 MAX_GALLERY_EMBEDS     = 4               # embed 最多顯示幾張圖（Discord 限制）
-MAX_ARCHIVE_FILES      = 10              # 單則推文最多備份幾個媒體檔
+MAX_ARCHIVE_FILES      = 20              # 單則推文最多備份幾個媒體檔（X 單則推文最多 20 張圖）
+MAX_FXTWITTER_LINKS    = 3               # 單則訊息最多查詢幾個 FixTweet 連結的媒體
+MAX_EMBED_FIELD_CHARS  = 1000            # embed field value 上限 1024，保留一點餘裕
 MAX_ARCHIVE_FILE_SIZE  = 25 * 1024 * 1024  # 25MB：獨立於伺服器實際上傳上限的硬上限，
                                             # 避免 Boost 過的伺服器（上限可達 500MB）在
                                             # 免費層小 VM 上下載/上傳超大檔案耗光頻寬與資源
@@ -79,6 +81,12 @@ _ALWAYS_VIDEO_DOMAINS = (
 )
 
 _FXTWITTER_DOMAINS = ("fxtwitter.com", "vxtwitter.com", "fixupx.com")
+
+_FXTWITTER_STATUS_RE = re.compile(
+    r"https?://(?:www\.)?(?:fxtwitter|vxtwitter|fixupx)\.com/([^/\s<>?#]+)/status(?:es)?/(\d+)",
+    re.IGNORECASE,
+)
+_FXTWITTER_API_URL = "https://api.fxtwitter.com/{user}/status/{status_id}"
 
 # 下載媒體時偽裝成瀏覽器 User-Agent，避免 Twitter/X 的 CDN
 # 對預設的 aiohttp User-Agent 回傳 403。
@@ -470,6 +478,55 @@ def _is_fxtwitter_message(msg: discord.Message) -> bool:
     return any(domain in content for domain in _FXTWITTER_DOMAINS)
 
 
+async def _fetch_fxtwitter_media(
+    msg: discord.Message,
+    log: str,
+) -> tuple[list[str], list[str]] | None:
+    """
+    用 FxTwitter API 取得推文完整的圖片與影片網址，回傳 (photos, videos)。
+
+    為什麼不直接用 Discord 的 embed：一則訊息最多只有 10 個 embed，
+    X 單則推文最多 20 張圖，用 embed 永遠看不到第 11 張以後。
+    API 失敗（逾時、非 200、格式不符）回傳 None，由呼叫端退回 embed 的結果。
+    """
+    targets: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for m in _FXTWITTER_STATUS_RE.finditer(msg.content or ""):
+        user, status_id = m.group(1), m.group(2)
+        if status_id not in seen:
+            seen.add(status_id)
+            targets.append((user, status_id))
+    targets = targets[:MAX_FXTWITTER_LINKS]
+    if not targets:
+        return None
+
+    photos: list[str] = []
+    videos: list[str] = []
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=_DOWNLOAD_HEADERS) as session:
+            for user, status_id in targets:
+                api_url = _FXTWITTER_API_URL.format(user=user, status_id=status_id)
+                async with session.get(api_url) as response:
+                    if response.status != 200:
+                        print(f"[{log}] FXAPI-FAIL  HTTP {response.status}  {api_url}")
+                        return None
+                    data = await response.json(content_type=None)
+                media = ((data or {}).get("tweet") or {}).get("media") or {}
+                for item in media.get("all") or []:
+                    url = item.get("url")
+                    if not url:
+                        continue
+                    if item.get("type") == "photo":
+                        photos.append(url)
+                    elif item.get("type") in ("video", "gif"):
+                        videos.append(url)
+    except Exception as exc:
+        print(f"[{log}] FXAPI-FAIL  {type(exc).__name__}")
+        return None
+    return photos, videos
+
+
 def _collect_video_urls(msg: discord.Message) -> list[str]:
     """取得 Discord 從 FixTweet 展開後提供的實際影片網址。"""
     urls: list[str] = []
@@ -801,8 +858,18 @@ def _build_embeds(
         embeds.append(e)
 
     if extra_urls:
-        links = "\n".join(f"[圖片 {i + MAX_GALLERY_EMBEDS + 1}]({u})" for i, u in enumerate(extra_urls))
-        main.add_field(name=f"另外 {len(extra_urls)} 張圖片", value=links, inline=False)
+        # field value 上限 1024 字元，張數多（例如 20 張）時全列出來會超過，
+        # 導致整則 Starboard 貼文送出失敗，所以超過就截斷。
+        lines: list[str] = []
+        used = 0
+        for i, u in enumerate(extra_urls):
+            line = f"[圖片 {i + MAX_GALLERY_EMBEDS + 1}]({u})"
+            if used + len(line) + 1 > MAX_EMBED_FIELD_CHARS - 20:
+                lines.append(f"…另有 {len(extra_urls) - i} 張")
+                break
+            lines.append(line)
+            used += len(line) + 1
+        main.add_field(name=f"另外 {len(extra_urls)} 張圖片", value="\n".join(lines), inline=False)
 
     return embeds
 
@@ -1205,9 +1272,17 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
 
     # FixTweet 的 embed URL 會在原推文刪除後失效，因此上榜時把所有圖與影片
     # 重新上傳至 Starboard。主 embed 仍保留，作為原始訊息當下的預覽。
+    # 媒體清單優先用 FxTwitter API（不受 Discord 單則訊息 10 個 embed 的限制），
+    # API 失敗才退回 Discord embed 抓到的結果。
     archive_urls: list[str] = []
     if _is_fxtwitter_message(msg) and _settings(config).get("archive_enabled", True):
-        archive_urls = image_urls + _collect_video_urls(msg)
+        api_media = await _fetch_fxtwitter_media(msg, log)
+        if api_media is not None:
+            api_photos, api_videos = api_media
+            image_urls   = api_photos or image_urls
+            archive_urls = api_photos + api_videos
+        else:
+            archive_urls = image_urls + _collect_video_urls(msg)
 
     content_text = _format_content(
         emoji_str, star_count, channel.mention, min_count,
