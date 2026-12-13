@@ -933,6 +933,13 @@ async def _handle_withdraw(payload: discord.RawReactionActionEvent) -> bool:
 
     main_msg, extra_msgs = await _fetch_starboard_msgs(star_channel, orig_id, config)
 
+    # index 裡沒有這筆紀錄時（例如貼文是另一台機器上的 bot 發的、config 被換過），
+    # 改用被按的主貼文本身，以及它 footer 記錄的附屬訊息 ID 來刪。
+    if main_msg is None and reacted_msg.author == bot.user and _parse_message_id(footer) == orig_id:
+        main_msg = reacted_msg
+        fetched = await asyncio.gather(*[_safe_fetch(star_channel, i) for i in _parse_extra_ids(footer)])
+        extra_msgs = [m for m in fetched if m is not None]
+
     # 平行刪除主貼文與所有附屬訊息
     await asyncio.gather(*[_safe_delete(m) for m in ([main_msg] + extra_msgs) if m])
 
